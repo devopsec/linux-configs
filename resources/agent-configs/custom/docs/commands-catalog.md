@@ -8,7 +8,7 @@ User-level slash commands shared by Junie CLI and Claude Code. Project commands 
 | **`/histmgr`** | `~/.<agent>/custom/scripts/histmgr/histmgr.py` | Session history (Junie or Claude Code): `list`, `show`, `mine`, `choose`, `delete`, `stats`, `patterns` |
 | **`/agentmgr`** | `~/.<agent>/custom/scripts/agentmgr/agentmgr.py` | Agent mgmt: `status`, `docs`, `skills`, `commands` (`lint --examples`), `config`, `steer`, `sadkitti`, `test`, `mcp`; Junie-only `tune`, `workflow`, `models` |
 | **`/sectool`** | `~/.<agent>/custom/scripts/sectools/sectool.py` | Security tools: `audit` (live GCP), `review` (IaC), `remediate`, `refactor` (non-interactive by default) |
-| **`/find-housing`** | `~/.<agent>/custom/scripts/find-housing/find_housing.py` | Craigslist apartment search (no LLM): `--city` (required unless in `~/.config/find_housing.cfg`), rent/bed/bath filters, `--query`, `--details`, `--format table\|json` |
+| **`/find-housing`** | `~/.<agent>/custom/scripts/find-housing/find_housing.py` | Realtor.com (HomeHarvest), Craigslist and Zillow rental search (no LLM): `--city` (required unless in `~/.config/find_housing.cfg`), repeatable `--source`, rent/bed/bath/sqft/`--property-type` filters, search area by `--draw` (map in the browser) or `--area`, `--query`, `--details`, result cache, `--save`/`--list-saved`, `--watch`, `--format table\|json` |
 
 **Direct (no agent) shims:** `~/.<agent>/custom/bin/{agentmgr,histmgr,sectool,find-housing}` (symlink onto `PATH` / `~/.local/bin` if desired). They resolve the script next to themselves, so either agent's copy works. Prefer these when you want zero-LLM latency.
 
@@ -191,42 +191,66 @@ python3 ~/.<agent>/custom/scripts/find-housing/find_housing.py --format json <ar
 
 | Option | Role |
 |--------|------|
-| `--city` (required unless `city` is in the config) | City name mapped to a Craigslist subdomain; unknown cities fall back to the name without spaces |
-| `--max-rent`, `--min/max-bedrooms`, `--min/max-bathrooms` | Search filters |
-| `--query` | Free-text search (URL-encoded) |
-| `--max-listings` | Result cap, default 10 |
-| `--details` / `--no-details` | Adds each posting body (one request per listing, capped by `--max-listings`); `--no-details` overrides a config `details = yes` |
-| `--format table\|json` | Output; JSON is `{city, count, listings[]}` |
+| `--city` (required for searches unless `city` is in the config) | Free-form city; Realtor.com (HomeHarvest) and Zillow resolve it themselves, Craigslist maps it to a subdomain (unknown cities fall back to the name without spaces) |
+| `--area NAME\|POINTS` | Search inside a polygon instead of the whole city: the name of an area saved by `--draw`, or `"lat,lon;lat,lon;lat,lon[;...]"` (3 to 200 points, rounded to 5 decimals; a crossing, touching or empty outline exits 2). An unknown name exits 1 before any request. `--city` stays required (Craigslist site, map centre) |
+| `--draw [NAME]` | Serves `draw_area.html` on a random `127.0.0.1` port under a one-time token path, opens it in the default browser and waits up to 300 s for the outline drawn there (freehand drag; **Search this area** submits, **Cancel** aborts). The polygon is validated by the script, saved as NAME (default `last`) and searched. An area already saved as NAME is shown for redrawing. Cancel or timeout exits 1; not combinable with `--area`; replaces a config `area` |
+| `--list-areas` | Prints the saved areas (table: name, point count, bounding box; JSON: `name`, `points`), no search, no `--city`, no network |
+| `--source` | Sources searched in order: `realtor` (default, through HomeHarvest), `craigslist`, `zillow`, `all`. Repeatable and/or comma-separated; duplicates are dropped. Any failing source fails the run (exit 1; with several sources the message is prefixed with the source) |
+| `--min/max-rent`, `--min/max-bedrooms`, `--min/max-bathrooms`, `--min/max-sqft` | Numeric filters; 0 means no filter, except `--max-bedrooms 0`, which lists studios only; min above max exits 2 |
+| `--property-type` | `apartment`, `house`, `condo`, `townhome`, `multi_family`, `manufactured`; repeatable and/or comma-separated (`multi-family` is accepted) |
+| `--query` | Free-text search; server-side on Craigslist and Zillow, for `realtor` matched locally (every word in title, location or description) against the newest results fetched (three times the results wanted, at least 200) |
+| `--limit N` | Cap on the results of the whole run, default 1000; `0` returns everything. Sources are filled in the order given: none is asked for more than the results wanted (plus one, which tells whether a next page exists) and later sources are skipped once earlier ones delivered them. Source ceilings: Realtor.com 10,000, Craigslist one search page, Zillow one page |
+| `--page N` | Prints results `(N-1)*limit+1` to `N*limit` of the same search (default 1); needs a limit above 0. The run fetches the first `N*limit+1` results and cuts the page out, so pages stay consistent with local filtering |
+| `--details` / `--no-details` | Adds each posting body (Craigslist: one request per Craigslist result wanted, so use a small `--limit`; Realtor.com: no extra request; Zillow: no body); `--no-details` overrides a config `details = yes` |
+| `--headed` / `--no-headed` | `zillow` runs in Playwright's Chromium (needs `uv run --with playwright==1.65.1 playwright install chromium` once); default is Chromium's new headless mode (no window), which Zillow usually refuses with a bot check (exit 1 at once); `--headed` opens a visible window and waits up to 180 s so the check can be cleared by hand |
+| `--cache-ttl MINUTES`, `--refresh` | Results are cached per source and identical search (default 30 minutes, `0` disables); `--refresh` ignores the cached entry and stores the fresh one |
+| `--save REF...` | Saves listings of this search, each given as its result number (as printed by the run that saves; stable while the search is served from the cache) or URL; unknown references exit 1 and save nothing |
+| `--list-saved`, `--unsave REF...` | Print the saved listings / remove some (number from `--list-saved` or URL); no search, no `--city`, no network |
+| `--watch`, `--new-only` | Flag each listing as `new`, `changed` (rent differs) or `seen` against earlier `--watch` runs of the same search; `--new-only` prints only new or changed ones; both always fetch fresh results |
+| `--format table\|json` | Output; JSON is `{city, page, next_page, count, listings[]}` with `next_page` `null` on the last page (`{count, listings[]}` for the saved list); the table prints a next-page hint on stderr |
+| `--list-sources` | Prints the available sources (`name`, `default`, `browser`, `description`; table or JSON per `--format`), exit 0, no network, no `--city` needed |
 | `--check-args` | Parse-only; prints the fully merged namespace JSON (CLI + config + defaults), exit 0, no network |
 
-**Config file (optional):** `~/.config/find_housing.cfg`, one section `[find_housing]`. Keys mirror the CLI flags: `city`, `max_rent`, `min_bedrooms`, `max_bedrooms`, `min_bathrooms`, `max_bathrooms`, `query`, `max_listings`, `details`, `format`. Precedence: CLI flag > config file > built-in default (`max_listings` 10, `format` table, `details` no). A missing file behaves as before. `query =` (empty) means no query. Values are not interpolated (`%` is literal). `city`, `query` and `format` may be wrapped in one matching pair of single or double quotes (removed); an unmatched quote stays literal. Inline comments start at ` #` or ` ;` (whitespace required before the marker), so `city = boston # home` means `boston`; other punctuation such as `query = dog & cat` is kept as-is. Cross-source rule: a CLI flag replaces the config value for the same key only; if a config `min_*`/`max_*` then conflicts with the opposite CLI bound (config `min_bedrooms = 3` plus `--max-bedrooms 2`), exit 2 with a message naming the config path/value and the CLI flag/value; nothing is dropped silently. Booleans accept yes/no, on/off, true/false, 1/0.
+**Data model:** every source receives the same `SearchCriteria` and returns the same `Listing` record: `source`, `title`, `url`, `rent`, `bedrooms`, `bathrooms`, `sqft`, `property_type`, `location`, `body`, `saved_at`, `watch`. Values a source does not provide are `null`. The same record is used in the JSON output, the cache and the saved list; the table has one fixed column set (`# SOURCE RENT BR BA SQFT TYPE STATUS LOCATION TITLE URL`). Filters are sent to each source where it supports them (Craigslist: all; Realtor.com: all but `--query`; Zillow: all but `--max-bathrooms`) and re-checked locally for Realtor.com and Zillow, where a listing is dropped only when a known value violates a filter and a building or community is listed by its cheapest matching unit. A search area (`SearchCriteria.area`, `(latitude, longitude)` corners) is sent to Realtor.com as a GeoJSON `boundary` in place of the location lookup (HomeHarvest has no argument for it, so the script swaps in a scraper subclass that rewrites the `GetHomeSearch` query and fails loudly if that query changes or Realtor.com rejects the polygon), to Zillow as `mapBounds` of the bounding box without the city slug, and to Craigslist as `lat`/`lon`/`search_distance` of the covering circle; Realtor.com and Zillow results with a known position outside the polygon are dropped locally, Craigslist search pages carry no position.
+
+**Files:** cache `~/.cache/find_housing/<source>-<digest>.json` (entries older than 7 days are pruned); saved listings `~/.local/share/find_housing/saved.json`; watch state `~/.local/share/find_housing/watch.json` (entries not seen for 90 days are dropped); search areas `~/.local/share/find_housing/areas.json` (`--draw` adds or replaces one; a malformed file is never overwritten and fails `--draw`, `--area NAME` and `--list-areas` with exit 1). `XDG_CACHE_HOME` / `XDG_DATA_HOME` are honoured; files are owner-only. An unreadable cache entry is ignored with a warning, and searches with no results are not cached. A malformed saved or watch file is never overwritten: the options that update it (`--save`/`--unsave`/`--list-saved`, `--watch`/`--new-only`) exit 1 naming it before any request is made; a plain search only warns that saved listings are not marked. Updates of both files are serialised with a lock file, so parallel runs do not lose each other's changes. The cache key leaves the limit out: an entry records the limit it was fetched with and serves any search wanting no more than that. Cache and watch keys ignore the case and spacing of the city and the order of property types; they include the area's points, so a named and an inline area with the same corners share a key, and a search without an area keeps the key it had before areas existed.
+
+**Config file (optional):** `~/.config/find_housing.cfg`, one section `[find_housing]`. Keys mirror the CLI flags: `city`, `min_rent`, `max_rent`, `min_bedrooms`, `max_bedrooms`, `min_bathrooms`, `max_bathrooms`, `min_sqft`, `max_sqft`, `property_type`, `query`, `limit`, `details`, `format`, `source`, `headed`, `cache_ttl`, `area` (a saved name or `lat,lon;lat,lon;...` without spaces before a `;`). Precedence: CLI flag > config file > built-in default (`limit` 1000, `format` table, `details` no, `source` realtor, `headed` no, `cache_ttl` 30). A missing file behaves as before. `query =` (empty) means no query; an empty `source =` or `property_type =` is an error. Values are not interpolated (`%` is literal). `city`, `query`, `format`, `source`, `property_type` and `area` may be wrapped in one matching pair of single or double quotes (removed); an unmatched quote stays literal. Inline comments start at ` #` or ` ;` (whitespace required before the marker), so `city = boston # home` means `boston`; other punctuation such as `query = dog & cat` is kept as-is. Cross-source rule: a CLI flag replaces the config value for the same key only (a CLI `--source`/`--property-type` replaces the whole config list); if a config `min_*`/`max_*` then conflicts with the opposite CLI bound (config `min_bedrooms = 3` plus `--max-bedrooms 2`), exit 2 with a message naming the config path/value and the CLI flag/value; nothing is dropped silently. Booleans accept yes/no, on/off, true/false, 1/0.
 
 ```ini
 [find_housing]
 city = san francisco
+min_rent = 1500
 max_rent = 3000
 min_bedrooms = 1
 max_bedrooms = 3
 min_bathrooms = 1
 max_bathrooms = 2.5
+min_sqft = 600
+property_type = apartment, condo
 query = dog friendly
-max_listings = 5
+limit = 50
 details = no
 format = table
+source = realtor, craigslist
+cache_ttl = 30
 ```
 
-Unknown sections or keys, duplicate keys, bad numbers, negative values, `max_listings < 1`, min greater than max, or an invalid `format`/`details`/`city` exit 2 with the file path and key on stderr (no traceback, no network). Unreadable paths (for example a directory) also exit 2. Lint `--examples` runs with the real `~/.config` file, so a broken config or a config min above an example's `--max-*` value will make lint fail.
+Unknown sections or keys, duplicate keys, bad numbers, negative values, min greater than max, or an invalid `format`/`details`/`headed`/`city`/`source`/`property_type`/`area` exit 2 with the file path and key on stderr (no traceback, no network). Unreadable paths (for example a directory) also exit 2. Lint `--examples` runs with the real `~/.config` file, so a broken config or a config min above an example's `--max-*` value will make lint fail.
 
-**Dependencies:** PEP 723 inline (aiohttp, beautifulsoup4). The script re-runs itself under `uv run --quiet` (via `subprocess`, one level only, guarded by `FIND_HOUSING_UV_REEXEC`) on the search path when those are missing, so plain `python3` works for `--check-args` and usage errors. uv's stdout/stderr pass through; if uv exits 2 the script reports the failure and exits 1.
+**Dependencies:** PEP 723 inline (aiohttp, beautifulsoup4, homeharvest, playwright), `requires-python >=3.11,<3.14` because aiohttp 3.12 and pandas 2.3 (a HomeHarvest dependency) have no wheels for newer interpreters; uv downloads a matching Python when needed. The script re-runs itself under `uv run --quiet` (via `subprocess`, one level only, guarded by `FIND_HOUSING_UV_REEXEC`) on the search path when those are missing, so plain `python3` works for `--check-args`, `--list-sources`, `--list-areas`, `--list-saved`, `--unsave` and usage errors. The `--draw` page uses only the standard library on the script side; in the browser it loads Leaflet 1.9.4 from unpkg.com with subresource integrity, OpenStreetMap tiles and the Nominatim place search, under a nonce-based Content-Security-Policy. homeharvest and playwright are imported only when their source is searched. uv's stdout/stderr pass through; if uv exits 2 the script reports the failure and exits 1.
 
-**Exit codes:** 0 success (incl. zero results), 2 argument error, 1 network, parse, or dependency-resolution failure (stderr message, empty stdout). A uv dependency failure is reported as 1, never 2.
+**Exit codes:** 0 success (incl. zero results), 2 argument error, 1 network, parse, saved/watch/area-store or dependency-resolution failure, unknown `--area` name, or cancelled/timed-out `--draw` (stderr message, empty stdout). A uv dependency failure is reported as 1, never 2.
 
 **Examples**
 
 ```text
 --city "san francisco" --max-rent 3000 --min-bedrooms 1 --format json
 --city austin --min-bedrooms 2 --max-bedrooms 3 --min-bathrooms 1 --details --format json
---city "new york" --max-listings 20 --format table
+--city denver --min-rent 1500 --max-rent 2600 --min-sqft 900 --property-type house --source realtor --source craigslist --format json
+--city denver --draw --max-rent 2500 --format json
+--city denver --area last --max-rent 2000 --new-only --format json
+--list-saved --format table
 ```
 
 ## Authoring new commands

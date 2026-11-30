@@ -1,14 +1,24 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run --script
+#
 # /// script
-# requires-python = ">=3.11"
+# # aiohttp 3.12 and pandas 2.3 (pulled in by homeharvest) ship no wheels for Python 3.14+
+# requires-python = ">=3.11,<3.14"
 # dependencies = [
 #     "aiohttp==3.12.13",
 #     "beautifulsoup4==4.13.4",
+#     "homeharvest==2.1.0",
+#     "playwright==1.65.1",
 # ]
 # ///
-"""Search Craigslist apartment rentals without the LLM agent.
+#
 
-Standalone port of the Craigslist search in rental_agent/tools/web_tools.py.
+"""Search rentals on Realtor.com, Craigslist and Zillow without the LLM agent.
+
+Every source takes the same SearchCriteria and returns the same Listing records. Realtor.com is searched through
+HomeHarvest (github.com/ZacharyHampton/HomeHarvest); the Craigslist search is a standalone port of
+rental_agent/tools/web_tools.py; Zillow only answers a real browser, so that source loads the search page in
+Playwright's Chromium. Results are cached per source, and listings can be saved or watched for changes. The search can
+be limited to a polygon, given as points or drawn on the map page draw_area.html that the script serves locally.
 Run with: uv run ~/.junie/custom/scripts/find-housing/find_housing.py --city "san francisco"
 """
 
@@ -17,13 +27,24 @@ from __future__ import annotations
 import argparse
 import asyncio
 import configparser
+import fcntl
+import hashlib
 import json
 import math
 import os
 import re
+import secrets
 import subprocess
 import sys
-from dataclasses import asdict, dataclass
+import threading
+import time
+import webbrowser
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass, replace
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 from urllib.parse import ParseResult, urlencode, urljoin, urlparse
 
@@ -42,18 +63,122 @@ DETAIL_CONCURRENCY = 4
 UV_REEXEC_ENV = 'FIND_HOUSING_UV_REEXEC'
 CONFIG_SECTION = 'find_housing'
 CONFIG_FILE_PARTS = ('.config', 'find_housing.cfg')
-DEFAULT_MAX_LISTINGS = 10
+DEFAULT_LIMIT = 1000
 DEFAULT_FORMAT = 'table'
 FORMAT_CHOICES = ('table', 'json')
+DEFAULT_CACHE_TTL_MINUTES = 30
 CONFIG_NUMBER_TYPES = {
+    'min_rent': int,
     'max_rent': int,
     'min_bedrooms': int,
     'max_bedrooms': int,
     'min_bathrooms': float,
     'max_bathrooms': float,
-    'max_listings': int,
+    'min_sqft': int,
+    'max_sqft': int,
+    'limit': int,
+    'cache_ttl': int,
 }
-CONFIG_KEYS = frozenset({*CONFIG_NUMBER_TYPES, 'city', 'query', 'details', 'format'})
+RANGE_KEYS = (
+    ('min_rent', 'max_rent'),
+    ('min_bedrooms', 'max_bedrooms'),
+    ('min_bathrooms', 'max_bathrooms'),
+    ('min_sqft', 'max_sqft'),
+)
+CONFIG_BOOLEAN_KEYS = frozenset({'details', 'headed'})
+CONFIG_TEXT_KEYS = frozenset({'city', 'query', 'format', 'source', 'property_type', 'area'})
+CONFIG_KEYS = frozenset({*CONFIG_NUMBER_TYPES, *CONFIG_BOOLEAN_KEYS, *CONFIG_TEXT_KEYS})
+SOURCE_DESCRIPTIONS = {
+    'realtor': 'Realtor.com rental search through HomeHarvest (plain HTTP)',
+    'craigslist': 'Craigslist apartment search pages (plain HTTP)',
+    'zillow': 'Zillow rental search page, loaded in Chromium; usually needs --headed to pass the bot check',
+}
+SOURCE_CHOICES = tuple(SOURCE_DESCRIPTIONS)
+BROWSER_SOURCES = frozenset({'zillow'})
+ALL_SOURCES = 'all'
+DEFAULT_SOURCES = ('realtor',)
+PROPERTY_TYPES = ('apartment', 'house', 'condo', 'townhome', 'multi_family', 'manufactured')
+CRAIGSLIST_HOUSING_TYPES = {
+    'apartment': 1, 'condo': 2, 'multi_family': 4, 'house': 6, 'townhome': 9, 'manufactured': 10,
+}
+REALTOR_BASE_URL = 'https://www.realtor.com'
+REALTOR_PAGE_LIMIT = 200
+REALTOR_MAX_RESULTS = 10000
+REALTOR_OVERFETCH = 3
+REALTOR_SEARCH_TYPES = {
+    'apartment': ('apartment',),
+    'house': ('single_family',),
+    'condo': ('condos', 'condo_townhome_rowhome_coop', 'condo_townhome'),
+    'townhome': ('townhomes',),
+    'multi_family': ('multi_family', 'duplex_triplex'),
+    'manufactured': ('mobile',),
+}
+REALTOR_SEARCH_OPERATION = 'GetHomeSearch'
+REALTOR_BOUNDARY_REWRITES = (
+    ('$search_location: SearchLocation', '$boundary: GeoJSON'),
+    ('search_location: $search_location', 'boundary: $boundary'),
+)
+REALTOR_PROPERTY_TYPES = {
+    'apartment': 'apartment',
+    'single_family': 'house',
+    'condos': 'condo',
+    'condo': 'condo',
+    'condop': 'condo',
+    'coop': 'condo',
+    'condo_townhome_rowhome_coop': 'condo',
+    'condo_townhome': 'condo',
+    'townhomes': 'townhome',
+    'multi_family': 'multi_family',
+    'duplex_triplex': 'multi_family',
+    'mobile': 'manufactured',
+}
+ZILLOW_BASE_URL = 'https://www.zillow.com'
+ZILLOW_DATA_SELECTOR = 'script#__NEXT_DATA__'
+ZILLOW_RESULTS_PATH = ('props', 'pageProps', 'searchPageState', 'cat1', 'searchResults', 'listResults')
+ZILLOW_RENTALS_ONLY = {
+    'fr': {'value': True},
+    **{name: {'value': False} for name in ('fsba', 'fsbo', 'nc', 'cmsn', 'auc', 'fore')},
+}
+ZILLOW_HOME_TYPE_KEYS = ('sf', 'tow', 'mf', 'con', 'land', 'apa', 'manu', 'apco')
+ZILLOW_HOME_TYPE_FILTERS = {
+    'apartment': ('apa', 'apco'),
+    'house': ('sf',),
+    'condo': ('con', 'apco'),
+    'townhome': ('tow',),
+    'multi_family': ('mf',),
+    'manufactured': ('manu',),
+}
+ZILLOW_PROPERTY_TYPES = {
+    'APARTMENT': 'apartment',
+    'SINGLE_FAMILY': 'house',
+    'CONDO': 'condo',
+    'TOWNHOUSE': 'townhome',
+    'MULTI_FAMILY': 'multi_family',
+    'MANUFACTURED': 'manufactured',
+}
+BROWSER_TIMEOUT_SECONDS = 45
+BROWSER_HEADED_TIMEOUT_SECONDS = 180
+BROWSER_BLOCKED_STATUSES = frozenset({403, 429})
+BROWSER_INSTALL_COMMAND = 'uv run --with playwright==1.65.1 playwright install chromium'
+APP_DIR_NAME = 'find_housing'
+STORE_VERSION = 1
+CACHE_MAX_AGE_SECONDS = 7 * 24 * 3600
+WATCH_MAX_AGE_DAYS = 90
+AREA_MIN_POINTS = 3
+AREA_MAX_POINTS = 200
+AREA_DECIMALS = 5
+AREA_NAME_PATTERN = r'[a-z0-9][a-z0-9_-]{0,39}'
+DEFAULT_AREA_NAME = 'last'
+EARTH_RADIUS_MILES = 3958.8
+DRAW_PAGE = Path(__file__).with_name('draw_area.html')
+DRAW_TIMEOUT_SECONDS = 300
+DRAW_MAX_BODY_BYTES = 64 * 1024
+DRAW_CONTENT_POLICY = (
+    "default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; "
+    "img-src https://tile.openstreetmap.org data:; "
+    "connect-src 'self' https://nominatim.openstreetmap.org; base-uri 'none'; form-action 'none'; "
+    "frame-ancestors 'none'"
+)
 DEFAULT_PORTS = {'http': 80, 'https': 443}
 SKIPPED_TAGS = frozenset({'script', 'style'})
 BLOCK_TAGS = frozenset({
@@ -245,17 +370,281 @@ CRAIGSLIST_CITY_MAPPINGS = {
 
 @dataclass
 class Listing:
-    title: str | None
-    url: str | None
-    rent: int | None
-    location: str | None
-    bedrooms: int | None
-    bathrooms: float | None
+    """One rental listing; every source fills the same fields, leaving unknown values as None."""
+
+    source: str
+    title: str | None = None
+    url: str | None = None
+    rent: int | None = None
+    bedrooms: int | None = None
+    bathrooms: float | None = None
+    sqft: int | None = None
+    property_type: str | None = None
+    location: str | None = None
     body: str | None = None
+    saved_at: str | None = None
+    watch: str | None = None
+
+    @property
+    def key(self) -> str:
+        """Identity used by the saved and watch stores."""
+        return self.url or '|'.join(str(part) for part in (self.source, self.title, self.rent))
+
+
+LISTING_FIELD_TYPES: dict[str, type | tuple[type, ...]] = {
+    'source': str,
+    'title': str,
+    'url': str,
+    'rent': int,
+    'bedrooms': int,
+    'bathrooms': (int, float),
+    'sqft': int,
+    'property_type': str,
+    'location': str,
+    'body': str,
+    'saved_at': str,
+    'watch': str,
+}
+
+
+def listing_from_dict(data: Any) -> Listing:
+    """Rebuild a Listing from its JSON form, raising ValueError on anything that is not one."""
+    if not isinstance(data, dict):
+        raise ValueError('listing is not an object')
+    values: dict[str, Any] = {}
+    for name, kind in LISTING_FIELD_TYPES.items():
+        value = data.get(name)
+        if kind is int and isinstance(value, float) and value.is_integer():
+            value = int(value)
+        if value is not None and (isinstance(value, bool) or not isinstance(value, kind)):
+            raise ValueError(f'listing field {name!r} has an unexpected type')
+        values[name] = value
+    if not values['source']:
+        raise ValueError('listing has no source')
+    if values['bathrooms'] is not None:
+        values['bathrooms'] = float(values['bathrooms'])
+    return Listing(**values)
+
+
+Point = tuple[float, float]
+
+
+@dataclass(frozen=True)
+class SearchCriteria:
+    """What to search for; every source receives the same criteria. Unset filters are None.
+
+    `area` holds the (latitude, longitude) corners of a polygon to search in; empty means the whole city.
+    `limit` is the most listings a source should return; None means all it has.
+    """
+
+    city: str
+    min_rent: int | None = None
+    max_rent: int | None = None
+    min_bedrooms: int | None = None
+    max_bedrooms: int | None = None
+    min_bathrooms: float | None = None
+    max_bathrooms: float | None = None
+    min_sqft: int | None = None
+    max_sqft: int | None = None
+    property_types: tuple[str, ...] = ()
+    query: str | None = None
+    limit: int | None = DEFAULT_LIMIT
+    details: bool = False
+    headed: bool = False
+    area: tuple[Point, ...] = ()
+
+    @classmethod
+    def from_args(cls, args: argparse.Namespace) -> SearchCriteria:
+        """Build criteria from parsed arguments; 0 means 'no filter', except max_bedrooms 0 (studios only)."""
+        numbers = {key: getattr(args, key) for pair in RANGE_KEYS for key in pair}
+        filters = {key: value if value and value > 0 else None for key, value in numbers.items()}
+        if args.max_bedrooms == 0:
+            filters['max_bedrooms'] = 0
+        return cls(
+            city=args.city,
+            **filters,
+            property_types=tuple(args.property_type or ()),
+            query=(args.query or '').strip() or None,
+            limit=args.limit or None,
+            details=bool(args.details),
+            headed=bool(args.headed),
+            area=args.area if isinstance(args.area, tuple) else (),
+        )
 
 
 class FetchError(Exception):
-    """Raised when the Craigslist search request fails, returns an empty page, or returns unexpected markup."""
+    """Raised when a source request fails, returns an empty page, or returns an unexpected response."""
+
+
+class StoreError(Exception):
+    """Raised when a saved, watch or area store cannot be read, written, or does not contain a referenced entry."""
+
+
+class DrawError(Exception):
+    """Raised when no search area was drawn: the map page could not be served, or drawing was cancelled or timed out."""
+
+
+def _turn(origin: tuple[int, int], first: tuple[int, int], second: tuple[int, int]) -> int:
+    return (first[0] - origin[0]) * (second[1] - origin[1]) - (first[1] - origin[1]) * (second[0] - origin[0])
+
+
+def _between(start: tuple[int, int], end: tuple[int, int], point: tuple[int, int]) -> bool:
+    return all(min(low, high) <= value <= max(low, high) for low, high, value in zip(start, end, point, strict=True))
+
+
+def _segments_meet(a: tuple[int, int], b: tuple[int, int], c: tuple[int, int], d: tuple[int, int]) -> bool:
+    """True when segment a-b shares at least one point with segment c-d."""
+    turns = (_turn(c, d, a), _turn(c, d, b), _turn(a, b, c), _turn(a, b, d))
+    if turns[0] * turns[1] < 0 and turns[2] * turns[3] < 0:
+        return True
+    ends = ((c, d, a), (c, d, b), (a, b, c), (a, b, d))
+    return any(turn == 0 and _between(*end) for turn, end in zip(turns, ends, strict=True))
+
+
+def _is_simple(points: list[Point]) -> bool:
+    """True when the closed outline through `points` encloses an area and no edges cross, touch or fold back."""
+    scale = 10 ** AREA_DECIMALS
+    corners = [(round(latitude * scale), round(longitude * scale)) for latitude, longitude in points]
+    edges = list(zip(corners, (*corners[1:], corners[0]), strict=True))
+    if sum(start[0] * end[1] - end[0] * start[1] for start, end in edges) == 0:
+        return False
+    for index, (start, end) in enumerate(edges):
+        following = edges[(index + 1) % len(edges)][1]
+        back, onward = (start[0] - end[0], start[1] - end[1]), (following[0] - end[0], following[1] - end[1])
+        if _turn(start, end, following) == 0 and back[0] * onward[0] + back[1] * onward[1] > 0:
+            return False
+        last = len(edges) - 1 if index else len(edges) - 2
+        if any(_segments_meet(start, end, *edges[other]) for other in range(index + 2, last + 1)):
+            return False
+    return True
+
+
+def validate_area(raw: Any) -> tuple[Point, ...]:
+    """Turn [latitude, longitude] pairs into the corners of a search polygon, raising ValueError when unusable."""
+    if not isinstance(raw, (list, tuple)):
+        raise ValueError('area must be a list of latitude,longitude points')
+    points: list[Point] = []
+    for pair in raw:
+        numbers = [_number(value) for value in pair] if isinstance(pair, (list, tuple)) else []
+        if len(numbers) != 2 or None in numbers:
+            raise ValueError(f'area point {pair!r} must be a latitude,longitude pair')
+        point = (round(numbers[0], AREA_DECIMALS) + 0.0, round(numbers[1], AREA_DECIMALS) + 0.0)
+        if not (-90 <= point[0] <= 90 and -180 <= point[1] <= 180):
+            raise ValueError(f'area point {point[0]:g},{point[1]:g} is not a latitude,longitude on Earth')
+        if not points or points[-1] != point:
+            points.append(point)
+    if len(points) > 1 and points[0] == points[-1]:
+        points.pop()
+    if not AREA_MIN_POINTS <= len(points) <= AREA_MAX_POINTS:
+        raise ValueError(f'area needs {AREA_MIN_POINTS} to {AREA_MAX_POINTS} different points, got {len(points)}')
+    if not _is_simple(points):
+        raise ValueError('area outline must enclose an area without crossing or touching itself')
+    return tuple(points)
+
+
+def parse_area_name(raw: str) -> str:
+    """Normalise the name of a saved search area, raising ValueError when it is not a valid name."""
+    name = raw.strip().lower()
+    if not re.fullmatch(AREA_NAME_PATTERN, name):
+        raise ValueError(
+            f'area name {raw!r} must be 1 to 40 letters, digits, "-" or "_", starting with a letter or digit'
+        )
+    return name
+
+
+def parse_area(raw: str) -> str | tuple[Point, ...]:
+    """Parse --area: 'lat,lon;lat,lon;...' gives the polygon itself, anything else names a saved area."""
+    if ',' not in raw and ';' not in raw:
+        return parse_area_name(raw)
+    try:
+        pairs = [tuple(float(value) for value in part.split(',')) for part in raw.split(';') if part.strip()]
+    except ValueError:
+        raise ValueError(f'area points must look like lat,lon;lat,lon;lat,lon, got {raw!r}') from None
+    return validate_area(pairs)
+
+
+def area_contains(area: tuple[Point, ...], latitude: float, longitude: float) -> bool:
+    """True when the point lies inside the polygon (even-odd rule)."""
+    inside = False
+    for (lat1, lon1), (lat2, lon2) in zip(area, (*area[1:], area[0]), strict=True):
+        if (lat1 > latitude) != (lat2 > latitude):
+            if longitude < lon1 + (latitude - lat1) * (lon2 - lon1) / (lat2 - lat1):
+                inside = not inside
+    return inside
+
+
+def _in_area(area: tuple[Point, ...], latitude: float | None, longitude: float | None) -> bool:
+    """False only when an area is set and a known position lies outside it."""
+    return not area or latitude is None or longitude is None or area_contains(area, latitude, longitude)
+
+
+def area_bounds(area: tuple[Point, ...]) -> dict[str, float]:
+    latitudes, longitudes = zip(*area, strict=True)
+    return {'west': min(longitudes), 'east': max(longitudes), 'south': min(latitudes), 'north': max(latitudes)}
+
+
+def _miles_between(first: Point, second: Point) -> float:
+    lat1, lon1, lat2, lon2 = map(math.radians, (*first, *second))
+    chord = math.sin((lat2 - lat1) / 2) ** 2 + math.cos(lat1) * math.cos(lat2) * math.sin((lon2 - lon1) / 2) ** 2
+    return 2 * EARTH_RADIUS_MILES * math.asin(math.sqrt(chord))
+
+
+def area_circle(area: tuple[Point, ...]) -> tuple[float, float, int]:
+    """Return the centre (latitude, longitude) and the radius in whole miles of a circle covering the polygon."""
+    bounds = area_bounds(area)
+    centre = ((bounds['south'] + bounds['north']) / 2, (bounds['west'] + bounds['east']) / 2)
+    radius = max(_miles_between(centre, point) for point in area)
+    return round(centre[0], AREA_DECIMALS), round(centre[1], AREA_DECIMALS), max(1, math.ceil(radius))
+
+
+def area_geojson(area: tuple[Point, ...]) -> dict[str, Any]:
+    """Return the polygon as GeoJSON, which orders positions as longitude, latitude and closes the ring."""
+    ring = [[longitude, latitude] for latitude, longitude in (*area, area[0])]
+    return {'type': 'Polygon', 'coordinates': [ring]}
+
+
+def _parse_names(raw: str, label: str, choices: tuple[str, ...], *, allow_all: bool = False) -> list[str]:
+    names = [name.strip().lower().replace('-', '_') for name in raw.split(',')]
+    if not all(names):
+        raise ValueError(f'{label} must be a comma-separated list without empty entries')
+    expected = (*choices, ALL_SOURCES) if allow_all else choices
+    selected: list[str] = []
+    for name in names:
+        if name not in expected:
+            raise ValueError(f'unknown {label} {name!r}, expected one of {", ".join(expected)}')
+        selected.extend(choices if name == ALL_SOURCES else (name,))
+    return list(dict.fromkeys(selected))
+
+
+def parse_sources(raw: str) -> list[str]:
+    """Parse a comma-separated source list ('all' selects every source), dropping duplicates and keeping order."""
+    return _parse_names(raw, 'source', SOURCE_CHOICES, allow_all=True)
+
+
+def parse_property_types(raw: str) -> list[str]:
+    """Parse a comma-separated property type list, dropping duplicates and keeping order."""
+    return _parse_names(raw, 'property type', PROPERTY_TYPES)
+
+
+def _within(value: float | None, low: float | None, high: float | None) -> bool:
+    return value is None or ((low is None or value >= low) and (high is None or value <= high))
+
+
+def matches_criteria(listing: Listing, criteria: SearchCriteria) -> bool:
+    """Check the numeric and property type filters; a listing is rejected only by a known value that violates one."""
+    return (
+        _within(listing.rent, criteria.min_rent, criteria.max_rent)
+        and _within(listing.bedrooms, criteria.min_bedrooms, criteria.max_bedrooms)
+        and _within(listing.bathrooms, criteria.min_bathrooms, criteria.max_bathrooms)
+        and _within(listing.sqft, criteria.min_sqft, criteria.max_sqft)
+        and (not criteria.property_types or listing.property_type in (None, *criteria.property_types))
+    )
+
+
+def cheapest_match(units: list[Listing], criteria: SearchCriteria | None) -> Listing | None:
+    """Pick the cheapest unit of one property that matches the criteria (None when no unit does)."""
+    kept = [unit for unit in units if criteria is None or matches_criteria(unit, criteria)]
+    return min(kept, key=lambda unit: math.inf if unit.rent is None else unit.rent, default=None)
 
 
 def craigslist_subdomain(city: str) -> str:
@@ -267,29 +656,47 @@ def craigslist_subdomain(city: str) -> str:
 def build_search_url(
     city: str,
     *,
+    min_rent: int | None = None,
     max_rent: int | None = None,
     min_bedrooms: int | None = None,
     max_bedrooms: int | None = None,
     min_bathrooms: float | None = None,
     max_bathrooms: float | None = None,
+    min_sqft: int | None = None,
+    max_sqft: int | None = None,
+    property_types: tuple[str, ...] = (),
     query: str | None = None,
+    area: tuple[Point, ...] = (),
 ) -> str:
-    """Build a Craigslist apartment search URL with URL-encoded parameters."""
+    """Build a Craigslist apartment search URL with URL-encoded parameters.
+
+    Craigslist searches around a point, so an area is sent as the circle that covers it.
+    """
     base_url = f'https://{craigslist_subdomain(city)}.craigslist.org/search/apa'
     params: list[tuple[str, str]] = []
 
+    if min_rent and min_rent > 0:
+        params.append(('min_price', str(int(min_rent))))
     if max_rent and max_rent > 0:
         params.append(('max_price', str(int(max_rent))))
     if min_bedrooms and min_bedrooms > 0:
         params.append(('min_bedrooms', str(min_bedrooms)))
-    if max_bedrooms and max_bedrooms > 0:
+    if max_bedrooms is not None and max_bedrooms >= 0:
         params.append(('max_bedrooms', str(max_bedrooms)))
     if min_bathrooms and min_bathrooms > 0:
         params.append(('min_bathrooms', f'{min_bathrooms:g}'))
     if max_bathrooms and max_bathrooms > 0:
         params.append(('max_bathrooms', f'{max_bathrooms:g}'))
+    if min_sqft and min_sqft > 0:
+        params.append(('minSqft', str(int(min_sqft))))
+    if max_sqft and max_sqft > 0:
+        params.append(('maxSqft', str(int(max_sqft))))
+    params.extend(('housing_type', str(CRAIGSLIST_HOUSING_TYPES[kind])) for kind in property_types)
     if query and query.strip():
         params.append(('query', query.strip()))
+    if area:
+        latitude, longitude, miles = area_circle(area)
+        params.extend([('lat', f'{latitude:.5f}'), ('lon', f'{longitude:.5f}'), ('search_distance', str(miles))])
 
     params.extend([('availabilityMode', '0'), ('sale_date', 'all dates'), ('sort', 'date')])
     return f'{base_url}?{urlencode(params)}'
@@ -324,6 +731,11 @@ def _parse_housing(text: str | None) -> tuple[int | None, float | None]:
     return bedrooms, bathrooms
 
 
+def _parse_sqft(text: str | None) -> int | None:
+    match = re.search(r'(\d[\d,]*)\s*(?:ft2|ft²|sq\.?\s?ft|sqft)(?![a-z])', text or '', re.IGNORECASE)
+    return int(match.group(1).replace(',', '')) if match else None
+
+
 def _parse_card(card: Tag) -> Listing:
     link = card.find('a', href=True)
     url = str(link['href']) if link else None
@@ -332,19 +744,26 @@ def _parse_card(card: Tag) -> Listing:
     bedrooms, bathrooms = _parse_housing(housing or title)
     location = (_text(card.select_one('.location')) or '').strip('() ') or None
     return Listing(
+        source='craigslist',
         title=title,
         url=url,
         rent=_parse_rent(_text(card.select_one('.price'))),
-        location=location,
         bedrooms=bedrooms,
         bathrooms=bathrooms,
+        sqft=_parse_sqft(housing or title),
+        location=location,
     )
 
 
-def parse_search_results(html: str, limit: int) -> list[Listing]:
-    """Parse Craigslist search result cards into structured listings, keeping at most `limit`."""
+def parse_search_results(html: str, limit: int | None) -> list[Listing]:
+    """Parse Craigslist search result cards into structured listings, keeping at most `limit` (None keeps all)."""
     soup = BeautifulSoup(html, 'html.parser')
     return [_parse_card(card) for card in soup.select(SEARCH_RESULT_SELECTOR)[:limit]]
+
+
+def _request_error(url: str, err: Exception) -> FetchError:
+    reason = type(err).__name__ + (f': {err}' if str(err) else '')
+    return FetchError(f'request to {url} failed ({reason})')
 
 
 async def _get_text(session: aiohttp.ClientSession, url: str) -> str:
@@ -356,8 +775,7 @@ async def _get_text(session: aiohttp.ClientSession, url: str) -> str:
     except UnicodeDecodeError as err:
         raise FetchError(f'response from {url} could not be decoded: {err}') from err
     except (aiohttp.ClientError, asyncio.TimeoutError) as err:
-        reason = type(err).__name__ + (f': {err}' if str(err) else '')
-        raise FetchError(f'request to {url} failed ({reason})') from err
+        raise _request_error(url, err) from err
 
 
 async def fetch_search_page(session: aiohttp.ClientSession, url: str) -> str:
@@ -462,25 +880,819 @@ async def fetch_posting_bodies(session: aiohttp.ClientSession, listings: list[Li
         raise FetchError(f'unexpected error while fetching postings: {error!r}') from error
 
 
-async def run_search(args: argparse.Namespace) -> list[Listing]:
+def _positive_range(low: float | None, high: float | None) -> dict[str, float]:
+    bounds = {'min': low, 'max': high}
+    return {name: value for name, value in bounds.items() if value and value > 0}
+
+
+def _number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return None
+    return float(value)
+
+
+def _numeric(value: Any) -> float | None:
+    if isinstance(value, str):
+        match = re.fullmatch(r'\s*(\d+(?:\.\d+)?)\s*', value)
+        return float(match.group(1)) if match else None
+    return _number(value)
+
+
+def _string(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    return ' '.join(value.split()) or None
+
+
+def _first_number(*values: Any) -> float | None:
+    return next((number for number in map(_number, values) if number is not None), None)
+
+
+def _whole(value: float | None) -> int | None:
+    return int(value) if value is not None else None
+
+
+def _dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _dicts(value: Any) -> list[dict[str, Any]]:
+    return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
+
+
+def _site_url(base_url: str, target: str | None) -> str | None:
+    """Resolve a listing link against its source's site, rejecting links that leave that site."""
+    if not target or re.search(r'[\\\s]', target):
+        return None
+    try:
+        url = urljoin(f'{base_url}/', target)
+        host = urlparse(url).hostname or ''
+    except ValueError:
+        return None
+    site = urlparse(base_url).hostname.removeprefix('www.')
+    return url if url.startswith('https://') and (host == site or host.endswith(f'.{site}')) else None
+
+
+def _matches_query(listing: Listing, query: str | None) -> bool:
+    haystack = ' '.join(filter(None, (listing.title, listing.location, listing.body))).lower()
+    return all(word in haystack for word in (query or '').lower().split())
+
+
+def build_realtor_query(criteria: SearchCriteria) -> dict[str, Any]:
+    """Build the HomeHarvest scrape_property arguments for a rental search, newest listings first.
+
+    `boundary` is no scrape_property argument: fetch_realtor_results searches that polygon instead of the location.
+    """
+    if criteria.limit is None:
+        wanted = REALTOR_MAX_RESULTS
+    else:
+        wanted = max(criteria.limit * REALTOR_OVERFETCH, REALTOR_PAGE_LIMIT if criteria.query else 1)
+    query = {
+        'location': criteria.city,
+        'listing_type': 'for_rent',
+        'return_type': 'raw',
+        'limit': min(wanted, REALTOR_MAX_RESULTS),
+        'sort_by': 'list_date',
+        'sort_direction': 'desc',
+        'price_min': criteria.min_rent,
+        'price_max': criteria.max_rent,
+        'beds_min': criteria.min_bedrooms,
+        'beds_max': criteria.max_bedrooms,
+        'baths_min': criteria.min_bathrooms,
+        'baths_max': criteria.max_bathrooms,
+        'sqft_min': criteria.min_sqft,
+        'sqft_max': criteria.max_sqft,
+        'property_type': [name for kind in criteria.property_types for name in REALTOR_SEARCH_TYPES[kind]] or None,
+        'boundary': area_geojson(criteria.area) if criteria.area else None,
+    }
+    return {name: value for name, value in query.items() if value is not None}
+
+
+@contextmanager
+def _realtor_boundary(boundary: dict[str, Any] | None) -> Iterator[None]:
+    """While active, HomeHarvest searches inside the GeoJSON polygon `boundary` instead of the looked-up location."""
+    if boundary is None:
+        yield
+        return
+    import homeharvest
+
+    scraper = homeharvest.RealtorScraper
+
+    class BoundaryScraper(scraper):
+        def handle_location(self) -> dict[str, Any]:
+            return {'area_type': 'boundary', 'text': None}
+
+        def _graphql_post(self, query: str, variables: dict[str, Any], operation_name: str) -> Any:
+            if operation_name != REALTOR_SEARCH_OPERATION:
+                return super()._graphql_post(query, variables, operation_name)
+            for location, polygon in REALTOR_BOUNDARY_REWRITES:
+                if location not in query:
+                    raise RuntimeError(f'HomeHarvest no longer sends {location!r}, so it cannot search an area')
+                query = query.replace(location, polygon)
+            variables = {name: value for name, value in variables.items() if name != 'search_location'}
+            response = super()._graphql_post(query, {**variables, 'boundary': boundary}, operation_name)
+            errors = _dicts(_dict(response).get('errors'))
+            if errors:
+                raise RuntimeError(f'Realtor.com rejected the search area: {errors[0].get("message")}')
+            return response
+
+    homeharvest.RealtorScraper = BoundaryScraper
+    try:
+        yield
+    finally:
+        homeharvest.RealtorScraper = scraper
+
+
+def fetch_realtor_results(query: dict[str, Any]) -> list[Any]:
+    """Run a blocking HomeHarvest search and return its raw Realtor.com results."""
+    try:
+        from homeharvest import scrape_property
+    except ImportError as err:
+        raise FetchError(f'the homeharvest package is unavailable ({err}); run the script with uv run') from err
+    arguments = {name: value for name, value in query.items() if name != 'boundary'}
+    try:
+        with _realtor_boundary(query.get('boundary')):
+            results = scrape_property(**arguments)
+    except Exception as err:  # HomeHarvest raises its own errors, OSError, ValueError and a bare Exception
+        raise FetchError(f'Realtor.com search through HomeHarvest failed ({type(err).__name__}: {err})') from err
+    if not isinstance(results, list):
+        raise FetchError(f'unexpected HomeHarvest result ({type(results).__name__} instead of a list)')
+    return results
+
+
+def _realtor_bathrooms(description: dict[str, Any]) -> float | None:
+    bathrooms = _first_number(description.get('baths'), _numeric(description.get('baths_consolidated')))
+    full, half = _number(description.get('baths_full')), _number(description.get('baths_half'))
+    if bathrooms is None and (full is not None or half is not None):
+        bathrooms = (full or 0) + (half or 0) / 2
+    return bathrooms
+
+
+def _realtor_url(result: dict[str, Any]) -> str | None:
+    href, permalink = _string(result.get('href')), _string(result.get('permalink'))
+    target = href or (f'/rentals/details/{permalink}' if permalink else None)
+    return _site_url(REALTOR_BASE_URL, target)
+
+
+def _parse_realtor_units(result: dict[str, Any]) -> list[Listing]:
+    """Turn one raw result into a Listing per rentable unit (one Listing when it has no unit list)."""
+    description = _dict(result.get('description'))
+    address = _dict(_dict(result.get('location')).get('address'))
+    area = ', '.join(part for part in (_string(address.get('city')), _string(address.get('state_code'))) if part)
+    kind = _string(description.get('type'))
+    text = description.get('text')
+    listings = []
+    for unit in _dicts(result.get('units')) or [{}]:
+        details = _dict(unit.get('description'))
+        rent = _first_number(unit.get('list_price'), result.get('list_price'), result.get('list_price_min'))
+        listings.append(Listing(
+            source='realtor',
+            title=_string(description.get('name')) or _string(address.get('line')) or kind,
+            url=_realtor_url(result),
+            rent=_whole(rent),
+            bedrooms=_whole(_first_number(details.get('beds'), description.get('beds'))),
+            bathrooms=_first_number(_realtor_bathrooms(details), _realtor_bathrooms(description)),
+            sqft=_whole(_first_number(details.get('sqft'), description.get('sqft'))),
+            property_type=REALTOR_PROPERTY_TYPES.get(kind or ''),
+            location=area or None,
+            body=(text.strip() or None) if isinstance(text, str) else None,
+        ))
+    return listings
+
+
+def parse_realtor_results(results: list[Any], criteria: SearchCriteria) -> list[Listing]:
+    """Parse raw HomeHarvest results; a property is listed by its cheapest unit matching the criteria."""
+    listings: list[Listing] = []
+    for result in _dicts(results):
+        if len(listings) == criteria.limit:
+            break
+        position = _dict(_dict(_dict(result.get('location')).get('address')).get('coordinate'))
+        if not _in_area(criteria.area, _number(position.get('lat')), _number(position.get('lon'))):
+            continue
+        listing = cheapest_match(_parse_realtor_units(result), criteria)
+        if listing is not None and _matches_query(listing, criteria.query):
+            listing.body = listing.body if criteria.details else None
+            listings.append(listing)
+    return listings
+
+
+async def search_realtor(session: aiohttp.ClientSession, criteria: SearchCriteria) -> list[Listing]:
+    where = 'the search area' if criteria.area else criteria.city
+    print(f'searching Realtor.com rentals in {where} through HomeHarvest', file=sys.stderr)
+    results = await asyncio.to_thread(fetch_realtor_results, build_realtor_query(criteria))
+    return parse_realtor_results(results, criteria)
+
+
+async def fetch_rendered_html(url: str, wait_selector: str, *, headed: bool = False) -> str:
+    """Load a page in Chromium (new headless mode unless `headed`); return its HTML once `wait_selector` is attached."""
+    try:
+        from playwright.async_api import Error as PlaywrightError
+        from playwright.async_api import TimeoutError as PlaywrightTimeoutError
+        from playwright.async_api import async_playwright
+    except ImportError as err:
+        raise FetchError(f'the playwright package is unavailable ({err}); run the script with uv run') from err
+    seconds = BROWSER_HEADED_TIMEOUT_SECONDS if headed else BROWSER_TIMEOUT_SECONDS
+    try:
+        async with async_playwright() as playwright:
+            # channel='chromium' runs the full browser, so headless=True is Chromium's new headless mode
+            browser = await playwright.chromium.launch(channel='chromium', headless=not headed)
+            try:
+                page = await browser.new_page()
+                response = await page.goto(url, wait_until='domcontentloaded', timeout=seconds * 1000)
+                if not headed and response is not None and response.status in BROWSER_BLOCKED_STATUSES:
+                    raise FetchError(
+                        f'{url} answered HTTP {response.status} to the headless browser (bot check); '
+                        f'--headed opens a browser window where the check can be cleared by hand'
+                    )
+                await page.wait_for_selector(wait_selector, state='attached', timeout=seconds * 1000)
+                return await page.content()
+            finally:
+                await browser.close()
+    except PlaywrightTimeoutError as err:
+        raise FetchError(
+            f'{url} showed no search results within {seconds}s (bot check or changed layout; '
+            f'--headed opens a browser window where a check can be cleared by hand)'
+        ) from err
+    except PlaywrightError as err:
+        if "Executable doesn't exist" in str(err):
+            raise FetchError(f'Chromium for Playwright is not installed; run: {BROWSER_INSTALL_COMMAND}') from err
+        reason = (str(err).splitlines() or [type(err).__name__])[0]
+        raise FetchError(f'browser navigation to {url} failed ({reason})') from err
+
+
+def build_zillow_url(
+    city: str,
+    *,
+    min_rent: int | None = None,
+    max_rent: int | None = None,
+    min_bedrooms: int | None = None,
+    max_bedrooms: int | None = None,
+    min_bathrooms: float | None = None,
+    min_sqft: int | None = None,
+    max_sqft: int | None = None,
+    property_types: tuple[str, ...] = (),
+    query: str | None = None,
+    area: tuple[Point, ...] = (),
+) -> str:
+    """Build the Zillow rentals search URL for a free-form city name, with filters as a searchQueryState parameter.
+
+    An area replaces the city: Zillow is asked for the map section that contains the polygon.
+    """
+    slug = re.sub(r'[^a-z0-9]+', '-', city.lower()).strip('-')
+    url = f'{ZILLOW_BASE_URL}/homes/for_rent/' + ('' if area else f'{slug}_rb/')
+    wanted = {key for kind in property_types for key in ZILLOW_HOME_TYPE_FILTERS[kind]}
+    filters: dict[str, Any] = {
+        'mp': _positive_range(min_rent, max_rent),
+        'beds': {'min': 0, 'max': 0} if max_bedrooms == 0 else _positive_range(min_bedrooms, max_bedrooms),
+        'baths': _positive_range(min_bathrooms, None),
+        'sqft': _positive_range(min_sqft, max_sqft),
+        'att': {'value': query.strip()} if query and query.strip() else {},
+        **{key: {'value': False} for key in ZILLOW_HOME_TYPE_KEYS if wanted and key not in wanted},
+    }
+    filters = {name: value for name, value in filters.items() if value}
+    if not filters and not area:
+        return url
+    state: dict[str, Any] = {'isMapVisible': True, 'mapBounds': area_bounds(area)} if area else {}
+    state['filterState'] = {**ZILLOW_RENTALS_ONLY, **filters}
+    return f'{url}?{urlencode({"searchQueryState": json.dumps(state, separators=(",", ":"))})}'
+
+
+def _zillow_price(item: dict[str, Any]) -> float | None:
+    price = item.get('price')
+    return _first_number(item.get('unformattedPrice'), _parse_rent(price if isinstance(price, str) else None))
+
+
+def _zillow_property_type(result: dict[str, Any]) -> str | None:
+    if result.get('isBuilding') is True:
+        return 'apartment'
+    home_type = _dict(_dict(result.get('hdpData')).get('homeInfo')).get('homeType')
+    return ZILLOW_PROPERTY_TYPES.get(home_type) if isinstance(home_type, str) else None
+
+
+def _parse_zillow_units(result: dict[str, Any]) -> list[Listing]:
+    """Turn one search result into a Listing per unit type (one Listing when it is a single home)."""
+    area = ', '.join(filter(None, (_string(result.get('addressCity')), _string(result.get('addressState')))))
+    url = _site_url(ZILLOW_BASE_URL, _string(result.get('detailUrl')))
+    listings = []
+    for unit in _dicts(result.get('units')) or [{}]:
+        listings.append(Listing(
+            source='zillow',
+            title=_string(result.get('buildingName')) or _string(result.get('address')),
+            url=url,
+            rent=_whole(_first_number(_zillow_price(unit), _zillow_price(result))),
+            bedrooms=_whole(_first_number(_numeric(unit.get('beds')), _numeric(result.get('beds')))),
+            bathrooms=_first_number(_numeric(unit.get('baths')), _numeric(result.get('baths'))),
+            sqft=_whole(_first_number(_numeric(unit.get('area')), _numeric(result.get('area')))),
+            property_type=_zillow_property_type(result),
+            location=area or None,
+        ))
+    return listings
+
+
+def parse_zillow_results(html: str, url: str, criteria: SearchCriteria | None = None) -> list[Listing]:
+    """Parse a Zillow search page's __NEXT_DATA__ results; a building is listed by its cheapest matching unit."""
+    script = BeautifulSoup(html, 'html.parser').select_one(ZILLOW_DATA_SELECTOR)
+    try:
+        node: Any = json.loads(script.string or '') if script is not None else None
+    except (ValueError, RecursionError) as err:
+        raise FetchError(f'unexpected page data from {url} ({err})') from err
+    for key in ZILLOW_RESULTS_PATH:
+        node = node.get(key) if isinstance(node, dict) else None
+    if not isinstance(node, list):
+        raise FetchError(f'unexpected page markup from {url} (bot check or changed layout)')
+    area = criteria.area if criteria is not None else ()
+    listings = []
+    for result in _dicts(node):
+        position = _dict(result.get('latLong'))
+        if _in_area(area, _number(position.get('latitude')), _number(position.get('longitude'))):
+            listings.append(cheapest_match(_parse_zillow_units(result), criteria))
+    return [listing for listing in listings if listing is not None]
+
+
+async def search_zillow(session: aiohttp.ClientSession, criteria: SearchCriteria) -> list[Listing]:
+    url = build_zillow_url(
+        criteria.city,
+        min_rent=criteria.min_rent,
+        max_rent=criteria.max_rent,
+        min_bedrooms=criteria.min_bedrooms,
+        max_bedrooms=criteria.max_bedrooms,
+        min_bathrooms=criteria.min_bathrooms,
+        min_sqft=criteria.min_sqft,
+        max_sqft=criteria.max_sqft,
+        property_types=criteria.property_types,
+        query=criteria.query,
+        area=criteria.area,
+    )
+    print(f'searching {url} in a browser', file=sys.stderr)
+    html = await fetch_rendered_html(url, ZILLOW_DATA_SELECTOR, headed=criteria.headed)
+    return parse_zillow_results(html, url, criteria)[:criteria.limit]
+
+
+async def search_craigslist(session: aiohttp.ClientSession, criteria: SearchCriteria) -> list[Listing]:
     url = build_search_url(
-        args.city,
-        max_rent=args.max_rent,
-        min_bedrooms=args.min_bedrooms,
-        max_bedrooms=args.max_bedrooms,
-        min_bathrooms=args.min_bathrooms,
-        max_bathrooms=args.max_bathrooms,
-        query=args.query,
+        criteria.city,
+        min_rent=criteria.min_rent,
+        max_rent=criteria.max_rent,
+        min_bedrooms=criteria.min_bedrooms,
+        max_bedrooms=criteria.max_bedrooms,
+        min_bathrooms=criteria.min_bathrooms,
+        max_bathrooms=criteria.max_bathrooms,
+        min_sqft=criteria.min_sqft,
+        max_sqft=criteria.max_sqft,
+        property_types=criteria.property_types,
+        query=criteria.query,
+        area=criteria.area,
     )
     print(f'searching {url}', file=sys.stderr)
+    html = await fetch_search_page(session, url)
+    listings = parse_search_results(html, criteria.limit)
+    if criteria.details and listings:
+        print(f'fetching {len(listings)} posting(s)', file=sys.stderr)
+        await fetch_posting_bodies(session, listings, url)
+    return listings
+
+
+SOURCE_SEARCHES = {'realtor': search_realtor, 'craigslist': search_craigslist, 'zillow': search_zillow}
+
+
+def _app_dir(variable: str, *fallback: str) -> Path:
+    root = os.environ.get(variable, '')
+    return (Path(root) if os.path.isabs(root) else Path.home().joinpath(*fallback)) / APP_DIR_NAME
+
+
+def cache_dir() -> Path:
+    return _app_dir('XDG_CACHE_HOME', '.cache')
+
+
+def data_dir() -> Path:
+    return _app_dir('XDG_DATA_HOME', '.local', 'share')
+
+
+def saved_path() -> Path:
+    return data_dir() / 'saved.json'
+
+
+def watch_path() -> Path:
+    return data_dir() / 'watch.json'
+
+
+def areas_path() -> Path:
+    return data_dir() / 'areas.json'
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _timestamp() -> str:
+    return _now().isoformat(timespec='seconds')
+
+
+def _write_json(path: Path, payload: dict[str, Any]) -> None:
+    """Write JSON atomically, readable by the owner only."""
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    temporary = path.with_name(f'{path.name}.{os.getpid()}.tmp')
+    try:
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(descriptor, 'w', encoding='utf-8') as handle:
+            json.dump(payload, handle, indent=2)
+        os.replace(temporary, path)
+    except OSError:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
+def _criteria_digest(criteria: SearchCriteria, ignored: tuple[str, ...], **extra: Any) -> str:
+    fields = {key: value for key, value in asdict(criteria).items() if key not in ignored}
+    if not criteria.area:
+        del fields['area']  # a search without an area keeps the digest it had before areas existed
+    fields['city'] = ' '.join(criteria.city.lower().split())
+    fields['property_types'] = sorted(criteria.property_types)
+    return hashlib.sha256(json.dumps({**fields, **extra}, sort_keys=True).encode('utf-8')).hexdigest()[:24]
+
+
+def cache_path(source: str, criteria: SearchCriteria) -> Path:
+    return cache_dir() / f'{source}-{_criteria_digest(criteria, ("limit", "headed"), version=STORE_VERSION)}.json'
+
+
+def load_cached(source: str, criteria: SearchCriteria, ttl_minutes: int) -> list[Listing] | None:
+    """Return the cached listings of the same search no older than `ttl_minutes`, else None.
+
+    An entry counts only when it was fetched with at least this search's limit; it is cut down to that limit.
+    """
+    path = cache_path(source, criteria)
+    try:
+        payload = json.loads(path.read_text(encoding='utf-8'))
+        age = time.time() - float(payload['fetched_at'])
+        fetched = payload['limit']
+        if fetched is not None and (criteria.limit is None or int(fetched) < criteria.limit):
+            return None
+        listings = [listing_from_dict(item) for item in payload['listings']][:criteria.limit]
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError) as err:
+        print(f'ignoring unreadable cache entry {path} ({type(err).__name__}: {err})', file=sys.stderr)
+        return None
+    if not 0 <= age <= ttl_minutes * 60:
+        return None
+    print(f'using cached {source} results from {int(age // 60)} min ago (--refresh fetches again)', file=sys.stderr)
+    return listings
+
+
+def store_cached(source: str, criteria: SearchCriteria, listings: list[Listing]) -> None:
+    """Cache one source's listings and drop cache entries older than CACHE_MAX_AGE_SECONDS; failures only warn."""
+    payload = {
+        'version': STORE_VERSION,
+        'fetched_at': time.time(),
+        'limit': criteria.limit,
+        'listings': [asdict(item) for item in listings],
+    }
+    try:
+        _write_json(cache_path(source, criteria), payload)
+    except OSError as err:
+        print(f'could not update the cache in {cache_dir()} ({err})', file=sys.stderr)
+        return
+    for entry in cache_dir().glob('*.json'):
+        try:
+            if time.time() - entry.stat().st_mtime > CACHE_MAX_AGE_SECONDS:
+                entry.unlink()
+        except OSError:
+            continue  # another run removed it first, or it cannot be removed: pruning is best effort
+
+
+def _read_store(path: Path, section: str, kind: type) -> Any:
+    """Read one section of a store file; a missing file is an empty store, a malformed one a StoreError."""
+    try:
+        payload = json.loads(path.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        return kind()
+    except (OSError, ValueError, RecursionError) as err:
+        raise StoreError(f'cannot read {path} ({err}); fix or remove it') from err
+    content = payload.get(section) if isinstance(payload, dict) else None
+    if not isinstance(content, kind) or payload.get('version') != STORE_VERSION:
+        raise StoreError(f'{path} has no valid version {STORE_VERSION} {section!r} section; fix or remove it')
+    return content
+
+
+@contextmanager
+def _store_lock() -> Iterator[None]:
+    """Hold an exclusive lock so concurrent runs do not lose each other's saved or watch updates."""
+    path = data_dir() / 'lock'
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        handle = open(os.open(path, os.O_WRONLY | os.O_CREAT, 0o600), 'w', encoding='utf-8')
+    except OSError as err:
+        raise StoreError(f'cannot lock {path} ({err})') from err
+    with handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+
+
+def _write_store(path: Path, section: str, content: Any) -> None:
+    try:
+        _write_json(path, {'version': STORE_VERSION, section: content})
+    except OSError as err:
+        raise StoreError(f'cannot write {path} ({err})') from err
+
+
+def load_saved() -> list[Listing]:
+    path = saved_path()
+    try:
+        return [listing_from_dict(item) for item in _read_store(path, 'listings', list)]
+    except ValueError as err:
+        raise StoreError(f'{path} holds an invalid listing ({err}); fix or remove it') from err
+
+
+def resolve_refs(listings: list[Listing], refs: list[str]) -> list[Listing]:
+    """Resolve result numbers (1-based) or URLs to listings, raising StoreError for any that match nothing."""
+    by_url = {listing.url: listing for listing in listings if listing.url}
+    selected: list[Listing] = []
+    for ref in refs:
+        if ref.isascii() and ref.isdigit():
+            if not 1 <= int(ref) <= len(listings):
+                raise StoreError(f'no listing number {ref} (this list has {len(listings)} listing(s))')
+            selected.append(listings[int(ref) - 1])
+        elif ref in by_url:
+            selected.append(by_url[ref])
+        else:
+            raise StoreError(f'no listing with URL {ref} in this list')
+    return selected
+
+
+def save_listings(selected: list[Listing]) -> None:
+    """Add listings to the saved store, keeping the original save time of ones already there."""
+    with _store_lock():
+        saved = {listing.key: listing for listing in load_saved()}
+        for listing in selected:
+            previous = saved.get(listing.key)
+            listing.saved_at = previous.saved_at if previous else _timestamp()
+            saved[listing.key] = listing
+        _write_store(saved_path(), 'listings', [{**asdict(listing), 'watch': None} for listing in saved.values()])
+
+
+def mark_saved(listings: list[Listing]) -> None:
+    """Set saved_at on listings that are in the saved store; an unreadable store only warns."""
+    try:
+        saved = {listing.key: listing.saved_at for listing in load_saved()}
+    except StoreError as err:
+        print(f'saved listings are not marked: {err}', file=sys.stderr)
+        return
+    for listing in listings:
+        listing.saved_at = saved.get(listing.key)
+
+
+def apply_watch(listings: list[Listing], sources: list[str], criteria: SearchCriteria) -> None:
+    """Flag each listing as new, changed (rent differs) or seen against earlier runs of the same search."""
+    digest = _criteria_digest(criteria, ('limit', 'details', 'headed'), sources=sorted(sources))
+    cutoff = (_now() - timedelta(days=WATCH_MAX_AGE_DAYS)).isoformat(timespec='seconds')
+    with _store_lock():
+        searches = _read_store(watch_path(), 'searches', dict)
+        for search in searches.values():
+            entries = _dict(_dict(search).get('seen'))
+            recent = {key: entry for key, entry in entries.items() if str(_dict(entry).get('at', '')) >= cutoff}
+            _dict(search)['seen'] = recent
+        before = _dict(_dict(searches.get(digest)).get('seen'))
+        after = dict(before)
+        for listing in listings:
+            previous = before.get(listing.key)
+            listing.watch = 'new' if previous is None else 'seen' if previous.get('rent') == listing.rent else 'changed'
+            after[listing.key] = {'rent': listing.rent, 'at': _timestamp()}
+        searches[digest] = {'city': criteria.city, 'sources': sorted(sources), 'seen': after}
+        searches = {key: search for key, search in searches.items() if _dict(search).get('seen')}
+        _write_store(watch_path(), 'searches', searches)
+
+
+async def run_search(args: argparse.Namespace) -> list[Listing]:
+    """Search the selected sources in order, failing fast, until the requested page and one more listing are found.
+
+    No source is asked for more than that total, and later sources are skipped once it is reached. Every source gets
+    the same limit, whatever earlier sources returned, so that it returns the same listings for every page.
+    """
+    criteria = SearchCriteria.from_args(args)
+    wanted = None if criteria.limit is None else args.page * criteria.limit + 1
+    use_cache = args.cache_ttl > 0
+    listings: list[Listing] = []
     timeout = aiohttp.ClientTimeout(total=REQUEST_TIMEOUT_SECONDS)
     async with aiohttp.ClientSession(timeout=timeout, headers={'User-Agent': USER_AGENT}) as session:
-        html = await fetch_search_page(session, url)
-        listings = parse_search_results(html, args.max_listings)
-        if args.details and listings:
-            print(f'fetching {len(listings)} posting(s)', file=sys.stderr)
-            await fetch_posting_bodies(session, listings, url)
+        for source in args.source:
+            if wanted is not None and len(listings) >= wanted:
+                break
+            share = replace(criteria, limit=wanted)
+            fresh = args.refresh or args.watch or not use_cache
+            found = None if fresh else load_cached(source, share, args.cache_ttl)
+            if found is None:
+                try:
+                    found = await SOURCE_SEARCHES[source](session, share)
+                except FetchError as err:
+                    raise FetchError(f'{source}: {err}' if len(args.source) > 1 else str(err)) from err
+                if use_cache and found:
+                    store_cached(source, share, found)
+            listings.extend(found)
+    return listings[:wanted]
+
+
+def select_page(args: argparse.Namespace, listings: list[Listing]) -> tuple[list[Listing], bool]:
+    """Cut the search results down to the requested page and tell whether more results follow it."""
+    if not args.limit:
+        return listings, False
+    end = args.page * args.limit
+    return listings[end - args.limit:end], len(listings) > end
+
+
+def apply_stores(args: argparse.Namespace, listings: list[Listing]) -> list[Listing]:
+    """Mark saved listings, then apply --watch/--new-only and --save to this run's results."""
+    mark_saved(listings)
+    if args.watch:
+        apply_watch(listings, args.source, SearchCriteria.from_args(args))
+        if args.new_only:
+            listings = [listing for listing in listings if listing.watch != 'seen']
+    if args.save:
+        selected = resolve_refs(listings, args.save)
+        save_listings(selected)
+        print(f'saved {len(selected)} listing(s) to {saved_path()}', file=sys.stderr)
     return listings
+
+
+def run_saved_command(args: argparse.Namespace) -> list[Listing]:
+    """Handle --list-saved and --unsave: return the saved listings after removing the referenced ones."""
+    if not args.unsave:
+        return load_saved()
+    with _store_lock():
+        saved = load_saved()
+        removed = {listing.key for listing in resolve_refs(saved, args.unsave)}
+        saved = [listing for listing in saved if listing.key not in removed]
+        _write_store(saved_path(), 'listings', [asdict(listing) for listing in saved])
+    print(f'removed {len(removed)} saved listing(s) from {saved_path()}', file=sys.stderr)
+    return saved
+
+
+def check_stores(args: argparse.Namespace) -> None:
+    """Fail before any network request when a store this run must update is unreadable."""
+    if args.save:
+        load_saved()
+    if args.watch:
+        _read_store(watch_path(), 'searches', dict)
+
+
+def load_areas() -> dict[str, tuple[Point, ...]]:
+    """Return the saved search areas by name."""
+    path = areas_path()
+    try:
+        return {name: validate_area(points) for name, points in _read_store(path, 'areas', dict).items()}
+    except ValueError as err:
+        raise StoreError(f'{path} holds an invalid area ({err}); fix or remove it') from err
+
+
+def save_area(name: str, points: tuple[Point, ...]) -> None:
+    """Add or replace one saved search area."""
+    with _store_lock():
+        areas = {**load_areas(), name: points}
+        _write_store(areas_path(), 'areas', {key: [list(point) for point in value] for key, value in areas.items()})
+
+
+def resolve_area(area: str | tuple[Point, ...] | None) -> tuple[Point, ...]:
+    """Turn the --area value into polygon corners, looking a name up in the saved areas."""
+    if not isinstance(area, str):
+        return area or ()
+    areas = load_areas()
+    if area not in areas:
+        known = ', '.join(sorted(areas)) or 'none'
+        raise StoreError(f'no saved area {area!r} in {areas_path()} (saved: {known}); draw it with --draw {area}')
+    return areas[area]
+
+
+def render_draw_page(city: str, points: tuple[Point, ...], nonce: str) -> str:
+    """Fill the map page template with the city to show, the polygon to start from and the script nonce."""
+    settings = json.dumps({'city': city, 'points': points, 'maxPoints': AREA_MAX_POINTS}).replace('<', '\\u003c')
+    template = DRAW_PAGE.read_text(encoding='utf-8')
+    return template.replace('__NONCE__', nonce).replace('__SETTINGS__', settings)
+
+
+def _draw_handler(
+    token: str, page: bytes, policy: str, outcome: dict[str, Any], done: threading.Event,
+) -> type[BaseHTTPRequestHandler]:
+    """Build the request handler of the map page: it serves the page and takes the drawn polygon or a cancel."""
+
+    class Handler(BaseHTTPRequestHandler):
+        timeout = 10
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+        def _reply(self, status: int, body: bytes, content_type: str = 'application/json') -> None:
+            self.send_response(status)
+            self.send_header('Content-Type', content_type)
+            self.send_header('Content-Length', str(len(body)))
+            self.send_header('Content-Security-Policy', policy)
+            self.send_header('X-Content-Type-Options', 'nosniff')
+            self.send_header('Cache-Control', 'no-store')
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _reply_json(self, status: int, payload: dict[str, Any]) -> None:
+            self._reply(status, json.dumps(payload).encode('utf-8'))
+
+        def _posted_points(self) -> Any:
+            length = _numeric(self.headers.get('Content-Length'))
+            if length is None or length > DRAW_MAX_BODY_BYTES:
+                raise ValueError('area request has no size or is too large')
+            try:
+                return _dict(json.loads(self.rfile.read(int(length)))).get('points')
+            except RecursionError:
+                raise ValueError('area request is nested too deeply') from None
+
+        def do_GET(self) -> None:
+            if self.path == f'/{token}/':
+                self._reply(200, page, 'text/html; charset=utf-8')
+            else:
+                self._reply_json(404, {'error': 'not found'})
+
+        def do_POST(self) -> None:
+            if self.path == f'/{token}/cancel':
+                done.set()
+                self._reply_json(200, {})
+            elif self.path == f'/{token}/area':
+                try:
+                    points = validate_area(self._posted_points())
+                except ValueError as err:
+                    self._reply_json(400, {'error': str(err)})
+                    return
+                outcome['points'] = points
+                done.set()
+                self._reply_json(200, {'points': len(points)})
+            else:
+                self._reply_json(404, {'error': 'not found'})
+
+    return Handler
+
+
+def open_browser(url: str) -> bool:
+    """Open `url` in the default browser, which gets /dev/null as its output instead of this script's.
+
+    A browser started here outlives the script: it must not print into the results or keep the caller's pipes open.
+    """
+    sys.stdout.flush()
+    sys.stderr.flush()
+    outputs = (os.dup(1), os.dup(2))
+    null = os.open(os.devnull, os.O_WRONLY)
+    try:
+        os.dup2(null, 1)
+        os.dup2(null, 2)
+        return webbrowser.open(url)
+    except webbrowser.Error:
+        return False
+    finally:
+        os.dup2(outputs[0], 1)
+        os.dup2(outputs[1], 2)
+        for descriptor in (null, *outputs):
+            os.close(descriptor)
+
+
+def draw_area(city: str, initial: tuple[Point, ...] = ()) -> tuple[Point, ...]:
+    """Serve the map page on a loopback port, open it in the browser and return the polygon drawn there."""
+    token, nonce = secrets.token_urlsafe(16), secrets.token_urlsafe(16)
+    outcome: dict[str, Any] = {}
+    done = threading.Event()
+    try:
+        page = render_draw_page(city, initial, nonce).encode('utf-8')
+        handler = _draw_handler(token, page, DRAW_CONTENT_POLICY.format(nonce=nonce), outcome, done)
+        server = ThreadingHTTPServer(('127.0.0.1', 0), handler)
+    except (OSError, UnicodeDecodeError) as err:
+        raise DrawError(f'cannot serve the map page {DRAW_PAGE} ({err})') from err
+    url = f'http://127.0.0.1:{server.server_address[1]}/{token}/'
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        print(f'draw the search area at {url} (waiting up to {DRAW_TIMEOUT_SECONDS} s)', file=sys.stderr)
+        if not open_browser(url):
+            print('no browser could be started; open that address by hand', file=sys.stderr)
+        done.wait(DRAW_TIMEOUT_SECONDS)
+    except KeyboardInterrupt:
+        raise DrawError('drawing the search area was interrupted') from None
+    finally:
+        server.shutdown()
+        server.server_close()
+    if 'points' in outcome:
+        return outcome['points']
+    if done.is_set():
+        raise DrawError('drawing the search area was cancelled')
+    raise DrawError(f'no search area was drawn within {DRAW_TIMEOUT_SECONDS} s')
+
+
+def select_area(args: argparse.Namespace) -> tuple[Point, ...]:
+    """Return the polygon to search in: drawn now and saved (--draw), taken from --area, or empty for the whole city."""
+    if args.draw is None:
+        return resolve_area(args.area)
+    points = draw_area(args.city, load_areas().get(args.draw, ()))
+    try:
+        save_area(args.draw, points)
+    except StoreError as err:
+        print(f'the drawn search area is used for this search but was not saved: {err}', file=sys.stderr)
+    else:
+        print(
+            f'saved the search area as {args.draw!r} in {areas_path()}; search it again with --area {args.draw}',
+            file=sys.stderr,
+        )
+    return points
 
 
 def _or_dash(value: Any) -> str:
@@ -490,13 +1702,17 @@ def _or_dash(value: Any) -> str:
 def format_table(listings: list[Listing], *, with_body: bool = False) -> str:
     if not listings:
         return 'No listings found.'
-    headers = ['#', 'RENT', 'BR', 'BA', 'LOCATION', 'TITLE', 'URL']
+    headers = ['#', 'SOURCE', 'RENT', 'BR', 'BA', 'SQFT', 'TYPE', 'STATUS', 'LOCATION', 'TITLE', 'URL']
     rows = [
         [
             str(index),
+            listing.source,
             _or_dash(f'${listing.rent:,}' if listing.rent is not None else None),
             _or_dash(listing.bedrooms),
             _or_dash(f'{listing.bathrooms:g}' if listing.bathrooms is not None else None),
+            _or_dash(listing.sqft),
+            _or_dash(listing.property_type),
+            ','.join(filter(None, (listing.watch, 'saved' if listing.saved_at else None))) or '-',
             _or_dash(listing.location),
             _or_dash(listing.title),
             _or_dash(listing.url),
@@ -518,9 +1734,47 @@ def format_table(listings: list[Listing], *, with_body: bool = False) -> str:
     return '\n'.join([table, *bodies])
 
 
-def format_json(city: str, listings: list[Listing]) -> str:
+def format_sources(output_format: str) -> str:
+    """Describe every available source as a table or as JSON."""
+    sources = [
+        {
+            'name': name,
+            'default': name in DEFAULT_SOURCES,
+            'browser': name in BROWSER_SOURCES,
+            'description': description,
+        }
+        for name, description in SOURCE_DESCRIPTIONS.items()
+    ]
+    if output_format == 'json':
+        return json.dumps({'sources': sources}, indent=2)
+    rows = [['SOURCE', 'DEFAULT', 'BROWSER', 'DESCRIPTION']]
+    rows += [
+        [source['name'], *('yes' if source[key] else 'no' for key in ('default', 'browser')), source['description']]
+        for source in sources
+    ]
+    widths = [max(len(row[col]) for row in rows) for col in range(len(rows[0]) - 1)]
+    return '\n'.join('  '.join([*map(str.ljust, row, widths), row[-1]]) for row in rows)
+
+
+def format_areas(areas: dict[str, tuple[Point, ...]], output_format: str) -> str:
+    """Describe the saved search areas as a table (name, corner count, bounding box) or as JSON (name, points)."""
+    if output_format == 'json':
+        return json.dumps({'areas': [{'name': name, 'points': points} for name, points in areas.items()]}, indent=2)
+    if not areas:
+        return 'No saved areas.'
+    rows = [['NAME', 'POINTS', 'SOUTH', 'WEST', 'NORTH', 'EAST']]
+    for name, points in areas.items():
+        bounds = area_bounds(points)
+        rows.append([name, str(len(points)), *(str(bounds[side]) for side in ('south', 'west', 'north', 'east'))])
+    widths = [max(len(row[col]) for row in rows) for col in range(len(rows[0]))]
+    return '\n'.join('  '.join(map(str.ljust, row, widths)).rstrip() for row in rows)
+
+
+def format_json(city: str | None, listings: list[Listing], *, page: int | None = None, more: bool = False) -> str:
+    """Render listings as JSON; `city` and the paging keys are omitted for the saved list, which is no search."""
     payload = {
-        'city': city,
+        **({'city': city} if city is not None else {}),
+        **({'page': page, 'next_page': page + 1 if more else None} if page is not None else {}),
         'count': len(listings),
         'listings': [asdict(listing) for listing in listings],
     }
@@ -543,18 +1797,24 @@ def _unquote(value: str) -> str:
 
 
 def _parse_config_value(key: str, raw: str) -> Any:
-    if key == 'details':
+    if key in CONFIG_BOOLEAN_KEYS:
         try:
             return configparser.ConfigParser.BOOLEAN_STATES[raw.strip().lower()]
         except KeyError:
             raise ConfigError(f'{key} must be yes/no, on/off, true/false or 1/0, got {raw!r}') from None
-    value = _unquote(raw) if key in ('city', 'query', 'format') else raw.strip()
+    value = _unquote(raw) if key in CONFIG_TEXT_KEYS else raw.strip()
     if key == 'query':
         return value or None
     if key == 'format':
         if value not in FORMAT_CHOICES:
             raise ConfigError(f'format must be one of {", ".join(FORMAT_CHOICES)}, got {raw!r}')
         return value
+    parsers = {'source': parse_sources, 'property_type': parse_property_types, 'area': parse_area}
+    if key in parsers:
+        try:
+            return parsers[key](value)
+        except ValueError as err:
+            raise ConfigError(str(err)) from None
     if key == 'city':
         if not value:
             raise ConfigError('city must not be empty')
@@ -565,10 +1825,7 @@ def _parse_config_value(key: str, raw: str) -> Any:
         number = CONFIG_NUMBER_TYPES[key](value)
     except ValueError:
         raise ConfigError(f'{key} must be a number, got {raw!r}') from None
-    if key == 'max_listings':
-        if number < 1:
-            raise ConfigError('max_listings must be at least 1')
-    elif not 0 <= number < math.inf:
+    if not 0 <= number < math.inf:
         raise ConfigError(f'{key} must be a non-negative number, got {raw!r}')
     return number
 
@@ -597,22 +1854,35 @@ def load_config(path: str) -> dict[str, Any]:
             if key not in CONFIG_KEYS:
                 raise ConfigError(f'unknown key {key!r} in [{CONFIG_SECTION}]')
             values[key] = _parse_config_value(key, raw)
-        for low, high in (('min_bedrooms', 'max_bedrooms'), ('min_bathrooms', 'max_bathrooms')):
-            if low in values and high in values and values[low] > values[high]:
+        for low, high in RANGE_KEYS:
+            if _crossed(values.get(low), values.get(high)):
                 raise ConfigError(f'{low} must not exceed {high}')
     except ConfigError as err:
         raise ConfigError(f'{path}: {err}') from None
     return values
 
 
+def _crossed(low: float | None, high: float | None) -> bool:
+    """True when both bounds are given and the minimum exceeds the maximum."""
+    return low is not None and high is not None and low > high
+
+
+def _merge_lists(groups: list[list[str]] | None) -> list[str] | None:
+    """Flatten the values of a repeatable list option, dropping duplicates and keeping order."""
+    return None if groups is None else list(dict.fromkeys(name for group in groups for name in group))
+
+
 def apply_config(args: argparse.Namespace, config: dict[str, Any], path: str = '') -> None:
+    args.source = _merge_lists(args.source)
+    args.property_type = _merge_lists(args.property_type)
     cli_keys = {key for key in CONFIG_KEYS if getattr(args, key, None) is not None}
+    if args.draw is not None:
+        cli_keys.add('area')  # --draw supplies the area of this run, like --area would
     for key, value in config.items():
         if key not in cli_keys:
             setattr(args, key, value)
-    for low, high in (('min_bedrooms', 'max_bedrooms'), ('min_bathrooms', 'max_bathrooms')):
-        low_value, high_value = getattr(args, low), getattr(args, high)
-        if low_value is None or high_value is None or low_value <= high_value:
+    for low, high in RANGE_KEYS:
+        if not _crossed(getattr(args, low), getattr(args, high)):
             continue
         if (low in cli_keys) == (high in cli_keys):
             continue  # same source: config conflicts are caught by load_config, CLI ones by validate_args
@@ -622,39 +1892,163 @@ def apply_config(args: argparse.Namespace, config: dict[str, Any], path: str = '
             f'--{from_cli.replace("_", "-")} {getattr(args, from_cli)} '
             f'(min must not exceed max; the CLI value wins for the same key, nothing is dropped)'
         )
-    if args.max_listings is None:
-        args.max_listings = DEFAULT_MAX_LISTINGS
+    if args.limit is None:
+        args.limit = DEFAULT_LIMIT
+    if args.cache_ttl is None:
+        args.cache_ttl = DEFAULT_CACHE_TTL_MINUTES
     if args.format is None:
         args.format = DEFAULT_FORMAT
     if args.details is None:
         args.details = False
+    if args.headed is None:
+        args.headed = False
+    if args.source is None:
+        args.source = list(DEFAULT_SOURCES)
+    if args.property_type is None:
+        args.property_type = []
+
+
+def _parsed_argument(parse: Any) -> Any:
+    def convert(raw: str) -> Any:
+        try:
+            return parse(raw)
+        except ValueError as err:
+            raise argparse.ArgumentTypeError(str(err)) from None
+
+    return convert
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog='find_housing.py',
-        description='Search Craigslist apartment rentals without the LLM agent.',
+        description='Search rentals on Realtor.com, Craigslist and Zillow without the LLM agent.',
+    )
+    parser.add_argument(
+        '--source',
+        action='append',
+        type=_parsed_argument(parse_sources),
+        metavar='SOURCE[,SOURCE...]',
+        help=f'source to search: {", ".join((*SOURCE_CHOICES, ALL_SOURCES))}; repeat the option or separate names '
+             f'with commas to search several, in the order given (default: {DEFAULT_SOURCES[0]})',
     )
     parser.add_argument('--city', help='city name, e.g. "san francisco" (required unless set in the config file)')
+    parser.add_argument(
+        '--area',
+        type=_parsed_argument(parse_area),
+        metavar='NAME|POINTS',
+        help='search inside a polygon instead of the whole city: the name of an area saved by --draw, or its corners '
+             'as "lat,lon;lat,lon;lat,lon[;...]". Realtor.com and Zillow then search the polygon even where it '
+             'leaves the city; Craigslist searches the circle around it',
+    )
+    parser.add_argument(
+        '--draw',
+        nargs='?',
+        const=DEFAULT_AREA_NAME,
+        type=_parsed_argument(parse_area_name),
+        metavar='NAME',
+        help=f'open a map in the browser, draw the search area there and search it; the area is saved as NAME '
+             f'(default: {DEFAULT_AREA_NAME}) for later --area NAME runs, and an area already saved under that name '
+             f'is shown for redrawing. Waits up to {DRAW_TIMEOUT_SECONDS} s',
+    )
+    parser.add_argument('--min-rent', type=int, help='minimum monthly rent in USD')
     parser.add_argument('--max-rent', type=int, help='maximum monthly rent in USD')
     parser.add_argument('--min-bedrooms', type=int, help='minimum number of bedrooms')
-    parser.add_argument('--max-bedrooms', type=int, help='maximum number of bedrooms')
+    parser.add_argument('--max-bedrooms', type=int, help='maximum number of bedrooms; 0 lists studios only')
     parser.add_argument('--min-bathrooms', type=float, help='minimum number of bathrooms')
     parser.add_argument('--max-bathrooms', type=float, help='maximum number of bathrooms')
+    parser.add_argument('--min-sqft', type=int, help='minimum living area in square feet')
+    parser.add_argument('--max-sqft', type=int, help='maximum living area in square feet')
+    parser.add_argument(
+        '--property-type',
+        action='append',
+        type=_parsed_argument(parse_property_types),
+        metavar='TYPE[,TYPE...]',
+        help=f'property type to include: {", ".join(PROPERTY_TYPES)}; repeat the option or separate names with '
+             f'commas (default: every type)',
+    )
     parser.add_argument('--query', help='free-text search, e.g. "dog friendly"')
-    parser.add_argument('--max-listings', type=int, help='maximum number of results (default: 10)')
+    parser.add_argument(
+        '--limit',
+        type=int,
+        help=f'maximum number of results in total, filled from the sources in the order given; 0 returns every '
+             f'result (default: {DEFAULT_LIMIT})',
+    )
+    parser.add_argument(
+        '--page',
+        type=int,
+        default=1,
+        help='which page of --limit results to print, to continue a search that reported more results (default: 1)',
+    )
     parser.add_argument(
         '--details',
         action=argparse.BooleanOptionalAction,
-        help='fetch each listing posting body (one request per listing); --no-details overrides the config file',
+        help='include each listing body (Craigslist: one request per listing); --no-details overrides the config file',
     )
     parser.add_argument('--format', choices=FORMAT_CHOICES, help='output format (default: table)')
+    parser.add_argument(
+        '--headed',
+        action=argparse.BooleanOptionalAction,
+        help='open a visible browser window for browser-based sources (zillow) instead of headless Chromium, so a '
+             'bot check can be cleared by hand (default: headless, no window)',
+    )
+    parser.add_argument(
+        '--cache-ttl',
+        type=int,
+        metavar='MINUTES',
+        help=f'reuse the results of an identical search for this many minutes; 0 turns the cache off '
+             f'(default: {DEFAULT_CACHE_TTL_MINUTES})',
+    )
+    parser.add_argument('--refresh', action='store_true', help='ignore cached results and store the fresh ones')
+    parser.add_argument(
+        '--save',
+        nargs='+',
+        metavar='REF',
+        help='save listings from this search, each given as its number in the results or its URL',
+    )
+    parser.add_argument(
+        '--unsave',
+        nargs='+',
+        metavar='REF',
+        help='remove saved listings, each given as its number in --list-saved or its URL; needs no --city',
+    )
+    parser.add_argument(
+        '--list-saved',
+        action='store_true',
+        help='print the saved listings (honours --format) and exit 0 without network access; needs no --city',
+    )
+    parser.add_argument(
+        '--watch',
+        action='store_true',
+        help='compare with earlier --watch runs of the same search and flag each listing as new, changed (rent '
+             'differs) or seen; always fetches fresh results',
+    )
+    parser.add_argument('--new-only', action='store_true', help='like --watch, but print only new or changed listings')
+    parser.add_argument(
+        '--list-sources',
+        action='store_true',
+        help='print the available sources (honours --format) and exit 0 without network access; needs no --city',
+    )
+    parser.add_argument(
+        '--list-areas',
+        action='store_true',
+        help='print the saved search areas (honours --format) and exit without network access; needs no --city',
+    )
     parser.add_argument(
         '--check-args',
         action='store_true',
         help='print the parsed arguments as JSON and exit 0 without network access',
     )
     return parser
+
+
+def validate_modes(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    args.watch = args.watch or args.new_only
+    if args.draw is not None and args.area is not None:
+        parser.error('--draw cannot be combined with --area (--draw NAME redraws the saved area NAME)')
+    if (args.list_saved or args.unsave) and (args.save or args.watch or args.draw is not None):
+        parser.error('--list-saved and --unsave cannot be combined with --save, --watch, --new-only or --draw')
+    if args.save and args.watch:
+        parser.error('--save cannot be combined with --watch or --new-only (they renumber the results)')
 
 
 def validate_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
@@ -664,21 +2058,17 @@ def validate_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> 
         parser.error('--city must not be empty')
     if not craigslist_subdomain(args.city):
         parser.error('--city must contain at least one letter or digit')
-    for flag, value in (
-        ('--max-rent', args.max_rent),
-        ('--min-bedrooms', args.min_bedrooms),
-        ('--max-bedrooms', args.max_bedrooms),
-        ('--min-bathrooms', args.min_bathrooms),
-        ('--max-bathrooms', args.max_bathrooms),
-    ):
+    for key in (*(key for pair in RANGE_KEYS for key in pair), 'cache_ttl', 'limit'):
+        value = getattr(args, key)
         if value is not None and not 0 <= value < math.inf:
-            parser.error(f'{flag} must be a non-negative number')
-    if args.max_listings is not None and args.max_listings < 1:
-        parser.error('--max-listings must be at least 1')
-    if args.min_bedrooms is not None and args.max_bedrooms is not None and args.min_bedrooms > args.max_bedrooms:
-        parser.error('--min-bedrooms must not exceed --max-bedrooms')
-    if args.min_bathrooms is not None and args.max_bathrooms is not None and args.min_bathrooms > args.max_bathrooms:
-        parser.error('--min-bathrooms must not exceed --max-bathrooms')
+            parser.error(f'--{key.replace("_", "-")} must be a non-negative number')
+    if args.page < 1:
+        parser.error('--page must be at least 1')
+    if args.page > 1 and not args.limit:
+        parser.error('--page needs a --limit above 0 (--limit 0 already returns every result)')
+    for low, high in RANGE_KEYS:
+        if _crossed(getattr(args, low), getattr(args, high)):
+            parser.error(f'--{low.replace("_", "-")} must not exceed --{high.replace("_", "-")}')
 
 
 def reexec_with_uv(argv: list[str]) -> int:
@@ -706,25 +2096,46 @@ def main(argv: list[str] | None = None) -> int:
         apply_config(args, config, config_path())
     except ConfigError as err:
         parser.error(str(err))
-    validate_args(parser, args)
+    if args.list_sources:
+        print(format_sources(args.format))
+        return 0
+    if args.list_areas:
+        try:
+            print(format_areas(load_areas(), args.format))
+        except StoreError as err:
+            print(f'error: {err}', file=sys.stderr)
+            return 1
+        return 0
+    validate_modes(parser, args)
+    stored = bool(args.list_saved or args.unsave)
+    if not stored:
+        validate_args(parser, args)
 
     if args.check_args:
         print(json.dumps(vars(args), indent=2))
         return 0
 
-    if aiohttp is None:
+    if aiohttp is None and not stored:
         return reexec_with_uv(forwarded)
 
     try:
-        listings = asyncio.run(run_search(args))
-    except FetchError as err:
+        if stored:
+            listings, more = run_saved_command(args), False
+        else:
+            check_stores(args)
+            args.area = select_area(args)
+            listings, more = select_page(args, asyncio.run(run_search(args)))
+            listings = apply_stores(args, listings)
+    except (FetchError, StoreError, DrawError) as err:
         print(f'error: {err}', file=sys.stderr)
         return 1
 
     if args.format == 'json':
-        print(format_json(args.city, listings))
+        print(format_json(None, listings) if stored else format_json(args.city, listings, page=args.page, more=more))
     else:
         print(format_table(listings, with_body=args.details))
+        if not stored and more:
+            print(f'more results follow: repeat the search with --page {args.page + 1}', file=sys.stderr)
     return 0
 
 

@@ -1,0 +1,70 @@
+[
+  {
+    "href": "https://www.realtor.com/rentals/details/123-Main-St-Apt-4_San-Francisco_CA_94103_M11111-22222",
+    "permalink": "123-Main-St-Apt-4_San-Francisco_CA_94103_M11111-22222",
+    "list_price": 2850,
+    "list_price_min": null,
+    "list_price_max": null,
+    "description": {
+      "name": null,
+      "type": "condos",
+      "text": "Sunny two bedroom.\nDog friendly building with parking.",
+      "beds": 2,
+      "baths_full": 1,
+      "baths_half": 1,
+      "sqft": 900
+    },
+    "location": {"address": {"line": "123 Main St Apt 4", "city": "San Francisco", "state_code": "CA"}},
+    "units": null
+  },
+  {
+    "href": null,
+    "permalink": "Mission-Lofts_San-Francisco_CA_94110_M33333-44444",
+    "list_price": null,
+    "list_price_min": 1900,
+    "list_price_max": 2400,
+    "description": {
+      "name": "Mission Lofts",
+      "type": "apartment",
+      "text": "Studios and one bedrooms. No pets.",
+      "beds": null,
+      "baths_full": null,
+      "baths_half": null,
+      "sqft": null
+    },
+    "location": {"address": {"line": "500 Valencia St", "city": "San Francisco", "state_code": "CA"}},
+    "units": [
+      {"list_price": 2400, "description": {"baths_consolidated": null, "baths": 1, "beds": 1, "sqft": 650}},
+      {"list_price": 1900, "description": {"baths_consolidated": "1", "baths": null, "beds": 0, "sqft": 420}},
+      "not-a-unit"
+    ]
+  },
+  {
+    "href": "/rentals/details/9-Oak-Ave_Daly-City_CA_94014_M55555-66666",
+    "permalink": null,
+    "list_price": 3100,
+    "list_price_min": null,
+    "list_price_max": null,
+    "description": {
+      "name": null,
+      "type": "single_family",
+      "text": null,
+      "beds": 3,
+      "baths_full": 2,
+      "baths_half": null,
+      "sqft": 1500
+    },
+    "location": {"address": {"line": "9 Oak Ave", "city": "Daly City", "state_code": "CA"}},
+    "units": []
+  },
+  "not-an-object",
+  {
+    "href": "javascript:alert(1)",
+    "permalink": null,
+    "list_price": "call",
+    "list_price_min": true,
+    "description": null,
+    "location": null,
+    "units": "none"
+  }
+]
