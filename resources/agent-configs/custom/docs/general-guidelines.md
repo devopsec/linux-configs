@@ -25,11 +25,12 @@ Private repo with stored credentials: they never leave the repo, for any reason.
 - Never use option-button/multi-select prompt UI (`ask_user` and similar): clipped on the user's IDE and blocks free-form replies. Ask inline instead: short numbered list, one line each, state the recommendation, leave room for "something else", then wait.
 
 ## Tokens, context, prompt caching
-- Read files only via `open`/`get_file_structure`/search tools with targeted line ranges; never `cat`/`bat`.
+- Use outlines or search to locate relevant lines, then open only those ranges; never `cat`/`bat`.
 - Constrain command output (`head`/`tail`/`grep`, or `> /tmp/*.log`); on failure quote only the error/stack trace.
 - Status updates and replies: findings, decisions, blockers only; no step narration or repetition. Verbose output goes to `/tmp/*.md`; reference the path.
 - Caching: batch reads/edits/tests; group same-type tool calls; keep tool path params byte-identical across calls (no trailing-slash or relative/absolute drift).
 - MCP: no duplicate servers; enable only workspace-relevant servers; avoid servers with dynamic schemas.
+- When a task needs an IDE tool that isn't listed directly, choose a repo-enabled IDE endpoint that has the current workspace open and supports the needed capability; route through its `execute_tool` as described in [IDE tool routing](ide-tool-routing.md). Load the reference only when needed; don't assume all IDEs expose the same commands.
 
 ## Engineering loop (every code task)
 1. **Understand**: restate the goal and acceptance criteria in one line; locate the exact code paths, callers, tests and config touched (search before reading; read definitions and usages, not whole files). If a requirement is ambiguous and the choice matters, ask once, inline; otherwise state the assumption and proceed.
