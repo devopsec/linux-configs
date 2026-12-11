@@ -1,15 +1,5 @@
 {
   "mcpServers": {
-    "pycharm": {
-      "type": "stdio",
-      "command": "/home/anon/.local/share/JetBrains/Toolbox/apps/pycharm/bin/pycharm",
-      "args": [
-        "stdioMcpServer"
-      ],
-      "env": {
-        "IJ_MCP_SERVER_PORT": "64343"
-      }
-    },
     "mise": {
       "type": "stdio",
       "command": "/usr/bin/mise",
@@ -20,6 +10,66 @@
       ],
       "env": {
         "MISE_CONFIG_FILE": "/home/anon/.config/mise/config.toml"
+      }
+    },
+    "pycharm": {
+      "type": "stdio",
+      "command": "/home/anon/.local/share/JetBrains/Toolbox/apps/pycharm/bin/pycharm",
+      "args": [
+        "stdioMcpServer"
+      ],
+      "env": {
+        "IJ_MCP_SERVER_PORT": "64343"
+      }
+    },
+    "clion": {
+      "type": "stdio",
+      "command": "/home/anon/.local/share/JetBrains/Toolbox/apps/clion/bin/clion",
+      "args": [
+        "stdioMcpServer"
+      ],
+      "env": {
+        "IJ_MCP_SERVER_PORT": "64344"
+      }
+    },
+    "rider": {
+      "type": "stdio",
+      "command": "/home/anon/.local/share/JetBrains/Toolbox/apps/rider/bin/rider",
+      "args": [
+        "stdioMcpServer"
+      ],
+      "env": {
+        "IJ_MCP_SERVER_PORT": "64482"
+      }
+    },
+    "phpstorm": {
+      "type": "stdio",
+      "command": "/home/anon/.local/share/JetBrains/Toolbox/apps/phpstorm/bin/phpstorm",
+      "args": [
+        "stdioMcpServer"
+      ],
+      "env": {
+        "IJ_MCP_SERVER_PORT": "64442"
+      }
+    },
+    "webstorm": {
+      "type": "stdio",
+      "command": "/home/anon/.local/share/JetBrains/Toolbox/apps/webstorm/bin/webstorm",
+      "args": [
+        "stdioMcpServer"
+      ],
+      "env": {
+        "IJ_MCP_SERVER_PORT": "64542"
+      }
+    },
+    "datagrip": {
+      "type": "stdio",
+      "command": "/home/anon/.local/share/JetBrains/Toolbox/apps/datagrip/bin/datagrip",
+      "args": [
+          "stdioMcpServer"
+      ],
+      "env": {
+          "IJ_MCP_SERVER_PORT": "64345"
       }
     }
   }

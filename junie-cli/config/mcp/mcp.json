@@ -1,34 +1,75 @@
 {
-  "mcpServers": {
-    "pycharm": {
-      "command": "/home/anon/.local/share/JetBrains/Toolbox/apps/pycharm/bin/pycharm",
-      "args": [
-        "stdioMcpServer"
-      ],
-      "env": {
-        "IJ_MCP_SERVER_PORT": "64343"
-      }
-    },
-    "clion": {
-      "command": "/home/anon/.local/share/JetBrains/Toolbox/apps/clion/bin/clion",
-      "args": [
-        "stdioMcpServer"
-      ],
-      "env": {
-        "IJ_MCP_SERVER_PORT": "64344"
-      },
-      "enabled": false
-    },
-    "mise": {
-      "command": "/usr/bin/mise",
-      "args": [
-        "--cd",
-        "/home/anon",
-        "mcp"
-      ],
-      "env": {
-        "MISE_CONFIG_FILE": "/home/anon/.config/mise/config.toml"
-      }
+    "mcpServers": {
+        "mise": {
+            "command": "/usr/bin/mise",
+            "args": [
+                "--cd",
+                "/home/anon",
+                "mcp"
+            ],
+            "env": {
+                "MISE_CONFIG_FILE": "/home/anon/.config/mise/config.toml"
+            }
+        },
+        "pycharm": {
+            "command": "/home/anon/.local/share/JetBrains/Toolbox/apps/pycharm/bin/pycharm",
+            "args": [
+                "stdioMcpServer"
+            ],
+            "env": {
+                "IJ_MCP_SERVER_PORT": "64343"
+            },
+            "enabled": false
+        },
+        "clion": {
+            "command": "/home/anon/.local/share/JetBrains/Toolbox/apps/clion/bin/clion",
+            "args": [
+                "stdioMcpServer"
+            ],
+            "env": {
+                "IJ_MCP_SERVER_PORT": "64344"
+            },
+            "enabled": false
+        },
+        "rider": {
+            "command": "/home/anon/.local/share/JetBrains/Toolbox/apps/rider/bin/rider",
+            "args": [
+                "stdioMcpServer"
+            ],
+            "env": {
+                "IJ_MCP_SERVER_PORT": "64482"
+            },
+            "enabled": false
+        },
+        "phpstorm": {
+            "command": "/home/anon/.local/share/JetBrains/Toolbox/apps/phpstorm/bin/phpstorm",
+            "args": [
+                "stdioMcpServer"
+            ],
+            "env": {
+                "IJ_MCP_SERVER_PORT": "64442"
+            },
+            "enabled": false
+        },
+        "webstorm": {
+            "command": "/home/anon/.local/share/JetBrains/Toolbox/apps/webstorm/bin/webstorm",
+            "args": [
+                "stdioMcpServer"
+            ],
+            "env": {
+                "IJ_MCP_SERVER_PORT": "64542"
+            },
+            "enabled": false
+        },
+        "datagrip": {
+            "command": "/home/anon/.local/share/JetBrains/Toolbox/apps/datagrip/bin/datagrip",
+            "args": [
+                "stdioMcpServer"
+            ],
+            "env": {
+                "IJ_MCP_SERVER_PORT": "64345"
+            },
+            "enabled": false
+        }
     }
-  }
 }
