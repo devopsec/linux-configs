@@ -6,7 +6,7 @@
 - Use the terminal tool with an extended timeout for the first `cargo build`/`clippy` (all
   dependencies compile) and for Miri.
 - Search std and dependencies with `scripts/api-find.sh` instead of opening large source
-  files; when you must open one, use `get_file_structure` first.
+  files; when you must open one, follow the entrypoint's large-file rule.
 - In PyCharm/RustRover sessions, the IDE's Rust inspections complement but don't replace
   `cargo clippy`; trust the CLI result.
 - Ask inline (numbered list) before: installing/upgrading toolchains, targets, or components

@@ -31,7 +31,7 @@ A ` ```sadkitti ` block is an interrupt: execute it (REFERENCE/REQUIRE/CACHE/IF/
 
 ## 4. Token & tool discipline
 - Search (`grep_search`/`glob_search`) before reading; batch independent reads in one turn; one edit tool call per file region, no re-reads of content already in context.
-- Files >4KB: `get_file_structure` first, then targeted `open`. Never `cat` files to terminal.
+- Files >4KB: use `get_file_structure` if available; otherwise follow the large-file row in `~/.junie/custom/docs/ide-tool-routing.md`. Open only the relevant ranges; never `cat` files to terminal.
 - Cite rules by path/section; don't paste guideline text. Don't re-read absorbed docs.
 - Keep outputs and replies terse.
 
