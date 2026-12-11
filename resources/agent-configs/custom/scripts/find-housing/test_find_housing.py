@@ -1391,7 +1391,7 @@ def test_cheapest_match_prefers_the_cheapest_matching_unit():
 
 
 def test_table_has_the_same_columns_for_every_source(fake_search, fake_realtor, capsys):
-    assert fh.main(['--city', 'san francisco', '--source', 'craigslist,realtor', '--limit', '9']) == 0
+    assert fh.main(['--city', 'san francisco', '--source', 'craigslist', '--source', 'realtor', '--limit', '9']) == 0
 
     header, first, *_, second = capsys.readouterr().out.splitlines()
     assert header.split() == [
@@ -1439,11 +1439,44 @@ def test_default_source_is_realtor(real_default, fake_realtor, craigslist_urls, 
     assert craigslist_urls == []
 
 
-def test_source_option_can_be_repeated_and_mixed_with_commas(capsys):
+def test_source_option_can_be_repeated_and_replaces_the_default(capsys):
     namespace = _check_args(
-        capsys, '--city', 'austin', '--source', 'zillow', '--source', 'craigslist,zillow', '--source', 'realtor',
+        capsys, '--city', 'austin', '--source', 'zillow', '--source', 's:craigslist', '--source', 'zillow',
     )
-    assert namespace['source'] == ['zillow', 'craigslist', 'realtor']
+    assert namespace['source'] == ['zillow', 'craigslist']
+    assert _check_args(capsys, '--city', 'austin', '--source', 'craigslist')['source'] == ['craigslist']
+    assert _check_args(capsys, '--city', 'austin', '--source', 'all')['source'] == ['realtor', 'craigslist', 'zillow']
+
+
+@pytest.mark.parametrize(
+    ('raw', 'expected'),
+    [
+        ('Zillow', ['zillow']),
+        ('s:realtor', ['realtor']),
+        ('svc:Craigslist', ['craigslist']),
+        ('site:all', ['realtor', 'craigslist', 'zillow']),
+        ('res.json', ['json:res.json']),
+        ('j:/tmp/a,b.json', ['json:/tmp/a,b.json']),
+        ('JSON: listings.txt ', ['json:listings.txt']),
+        ('/tmp/Map.HTML', ['map:/tmp/Map.HTML']),
+        ('m:page', ['map:page']),
+        ('map:c:/odd.json', ['map:c:/odd.json']),
+        ('x:res.json', ['json:x:res.json']),
+    ],
+)
+def test_parse_source_reads_sites_and_listing_files(raw, expected):
+    assert fh.parse_source(raw) == expected
+
+
+@pytest.mark.parametrize('raw', ['', 'redfin', 'realtor,zillow', 's:redfin', 'json:', 'x:res', 'listings.txt'])
+def test_parse_source_rejects_what_it_cannot_place(raw):
+    with pytest.raises(ValueError, match='unknown source .*json:FILE or map:FILE'):
+        fh.parse_source(raw)
+
+
+def test_config_source_list_may_hold_files(isolated_home, capsys):
+    _write_config(isolated_home, '[find_housing]\nsource = realtor, json:/tmp/old.json\ncity = austin\n')
+    assert _check_args(capsys)['source'] == ['realtor', 'json:/tmp/old.json']
 
 
 def test_repeated_sources_are_searched_in_the_order_given(fake_search, fake_realtor, fake_zillow, capsys):
@@ -1535,7 +1568,7 @@ def test_failing_source_discards_results_of_earlier_sources(monkeypatch, fake_se
         raise fh.FetchError('boom')
 
     monkeypatch.setattr(fh, 'fetch_realtor_results', fail)
-    assert fh.main(['--city', 'san francisco', '--source', 'craigslist,realtor', '--format', 'json']) == 1
+    assert fh.main(['--city', 'san francisco', '--source', 'craigslist', '--source', 'realtor', '--format', 'json']) == 1
 
     captured = capsys.readouterr()
     assert captured.out == ''
@@ -2714,7 +2747,7 @@ def test_studio_filter_conflicts_with_a_positive_minimum(capsys):
 
 
 def test_unset_max_bedrooms_adds_no_bedroom_filter(craigslist_urls, fake_zillow, capsys):
-    assert fh.main(['--city', 'denver', '--source', 'craigslist,zillow']) == 0
+    assert fh.main(['--city', 'denver', '--source', 'craigslist', '--source', 'zillow']) == 0
     assert 'max_bedrooms' not in parse_qs(urlparse(craigslist_urls[0]).query)
     assert fake_zillow[0][0] == 'https://www.zillow.com/homes/for_rent/denver_rb/'
 
@@ -3343,3 +3376,787 @@ def test_list_areas_works_without_third_party_deps():
     result = _run_without_deps('--list-areas', '--format', 'json')
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout) == {'areas': []}
+
+
+HARVEST_URL = 'https://www.realtor.com/rentals/details/8305-Harvest-Ln-1-8319_Highlands-Ranch_CO_80126_M94314-37743'
+GROVE_URL = 'https://www.realtor.com/rentals/details/The-Grove_Lakewood_CO_80214_M11111-22222'
+MAP_LISTINGS = [
+    {'source': 'realtor', 'title': '8305 Harvest Ln # 1-8319', 'url': HARVEST_URL, 'rent': 1450, 'bedrooms': 2,
+     'bathrooms': 1.0, 'sqft': 900, 'property_type': 'apartment', 'location': 'Highlands Ranch, CO',
+     'fit': {'tier': 'target', 'area': 'Highlands Ranch', 'zip': '80126', 'flags': ['garage']}, 'sqft_source': 'body'},
+    {'source': 'realtor', 'title': '8305 Harvest Ln Apt 2', 'url': HARVEST_URL.replace('1-8319', '2'), 'rent': 1900,
+     'location': 'Highlands Ranch, CO'},
+    {'source': 'realtor', 'title': 'The Grove', 'url': GROVE_URL, 'rent': 1650, 'location': 'Lakewood, CO',
+     'body': 'Tour The Grove </script><b>today</b>.'},
+    {'source': 'craigslist', 'title': 'Sunny room', 'url': 'https://denver.craigslist.org/apa/1.html'},
+]
+HARVEST_QUERY = '8305 harvest ln, highlands ranch, co 80126'
+
+
+@pytest.fixture
+def fake_geocode(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Answer geocoding requests from a table instead of Nominatim, without the pause between requests."""
+    asked: list[str] = []
+    places = {HARVEST_QUERY: (39.55, -104.97, False, None), '80214': (39.74, -105.07, True, None)}
+
+    def fake_request(query):
+        asked.append(query)
+        return places.get(query)
+
+    monkeypatch.setattr(fh, 'request_geocode', fake_request)
+    monkeypatch.setattr(fh, 'GEOCODE_INTERVAL_SECONDS', 0)
+    return asked
+
+
+def _listing_file(tmp_path: Path, listings: list = MAP_LISTINGS, **extra) -> str:
+    path = tmp_path / 'listings.json'
+    path.write_text(json.dumps({'city': 'denver', 'count': len(listings), 'listings': listings, **extra}))
+    return str(path)
+
+
+def _map_data(page: str) -> dict:
+    data = re.search(r'<script id="data" type="application/json">(.*?)</script>', page, re.DOTALL)
+    return json.loads(data.group(1))
+
+
+@pytest.mark.parametrize(
+    ('title', 'street'),
+    [
+        ('8167 W 9th Ave', '8167 W 9th Ave'),
+        ('1330 Zephyr St Apt 20', '1330 Zephyr St'),
+        ('9123 W Cedar Dr Unit D', '9123 W Cedar Dr'),
+        ('8305 Harvest Ln # 1-8319', '8305 Harvest Ln'),
+        ('7670 W 61st Ave #7700', '7670 W 61st Ave'),
+        ('8101-8195 W 9th Ave Unit 8121', '8101 W 9th Ave'),
+        ('670-680-690 N Pearl St # 670-11', '670 N Pearl St'),
+        ('75 75 Harrison St Duplex-75 Harrison St Unit B', '75 Harrison St'),
+        ('2700 Federal Blvd | Updated Apartments Near Downtown', '2700 Federal Blvd'),
+        ('213 S. Ingalls', '213 S Ingalls'),
+        ('3650 S Broadway', '3650 S Broadway'),
+        ('100 Main St NW, Suite 4', '100 Main St NW'),
+        ('701 28th St', '701 28th St'),
+        ('The Grove', None),
+        ('Westminster Park Plaza Apartment Homes 2740', None),
+        ('2 bed apartment near the park', None),
+        ('1500 sqft townhouse', None),
+        ('', None),
+        (None, None),
+    ],
+)
+def test_street_address_drops_units_and_rejects_names(title, street):
+    assert fh.street_address(title) == street
+
+
+@pytest.mark.parametrize(
+    ('body', 'street'),
+    [
+        ('Welcome to 3351 N Lafayette St, an apartment community in Cole.', '3351 N Lafayette St'),
+        ('The homes at 1183 and 1203 Lamar Street offer comfortable living.', '1203 Lamar Street'),
+        ('A 10 Minute Drive from downtown, at 4580 Tejon St.', '4580 Tejon St'),
+        ('Situated at 12051225 Yukon St, Station West has 76 affordable units.', None),
+        ('Two blocks from 6th Ave and Wadsworth Blvd.', None),
+        ('', None),
+        (None, None),
+    ],
+)
+def test_body_address_finds_a_written_out_street_address(body, street):
+    assert fh.body_address(body) == street
+
+
+def test_url_address_reads_street_city_and_zip():
+    assert fh.url_address(HARVEST_URL) == ('8305 Harvest Ln, Highlands Ranch, CO 80126', '80126')
+    assert fh.url_address(GROVE_URL) == (None, '80214')
+    assert fh.url_address('https://denver.craigslist.org/apa/1.html') == (None, None)
+    assert fh.url_address(None) == (None, None)
+
+
+def test_normalize_query_ignores_case_spacing_and_periods():
+    assert fh.normalize_query('  213 S. Ingalls ,Lakewood,  CO 80226 ') == '213 s ingalls, lakewood, co 80226'
+
+
+def test_geocode_queries_run_from_street_address_to_zip_centroid():
+    grove = fh.listing_from_dict({**MAP_LISTINGS[2], 'body': 'Visit us at 1205 Yukon St today.'})
+    assert fh.geocode_queries(grove) == [
+        ('1205 Yukon St, Lakewood, CO 80214', False),
+        ('The Grove, Lakewood, CO 80214', False),
+        ('80214', True),
+        ('Lakewood, CO', True),
+    ]
+    harvest = fh.listing_from_dict(MAP_LISTINGS[0])
+    assert fh.geocode_queries(harvest) == [
+        ('8305 Harvest Ln, Highlands Ranch, CO 80126', False),
+        ('80126', True),
+        ('Highlands Ranch, CO', True),
+    ]
+    bare = fh.Listing(source='craigslist', title='Sunny room', location='Golden, CO')
+    assert fh.geocode_queries(bare, '80401')[-2:] == [('80401', True), ('Golden, CO', True)]
+    assert fh.geocode_queries(fh.Listing(source='craigslist')) == []
+
+
+def test_geocoder_asks_once_and_answers_from_the_disk_cache(isolated_home, fake_geocode):
+    geocoder = fh.Geocoder()
+    assert geocoder.locate('8305 Harvest Ln, Highlands Ranch, CO 80126') == (39.55, -104.97, False, None)
+    assert geocoder.locate('8305 HARVEST LN,  Highlands Ranch, CO 80126') == (39.55, -104.97, False, None)
+    assert geocoder.locate('Nowhere, CO') is None
+    geocoder.save()
+    assert fake_geocode == [HARVEST_QUERY, 'nowhere, co']
+
+    path = isolated_home / '.cache' / 'find_housing' / 'geocode.json'
+    assert json.loads(path.read_text())['places'] == {HARVEST_QUERY: [39.55, -104.97, False, None], 'nowhere, co': None}
+    assert path.stat().st_mode & 0o777 == 0o600
+
+    again = fh.Geocoder()
+    assert again.locate(HARVEST_QUERY) == (39.55, -104.97, False, None)
+    assert again.locate('Nowhere, CO') is None
+    assert again.requests == 0
+    assert len(fake_geocode) == 2
+
+
+def test_geocoder_honours_xdg_cache_home(tmp_path, monkeypatch, fake_geocode):
+    monkeypatch.setenv('XDG_CACHE_HOME', str(tmp_path / 'xdg'))
+    geocoder = fh.Geocoder()
+    geocoder.locate('80214')
+    geocoder.save()
+    assert (tmp_path / 'xdg' / 'find_housing' / 'geocode.json').is_file()
+
+
+def test_geocoder_ignores_a_malformed_cache(isolated_home, fake_geocode, capsys):
+    path = isolated_home / '.cache' / 'find_housing' / 'geocode.json'
+    path.parent.mkdir(parents=True)
+    path.write_text('{not json')
+    assert fh.Geocoder().known == {}
+    assert 'ignoring the unreadable geocode cache' in capsys.readouterr().err
+
+    places = {'a': [1, 2, False, '80214'], 'b': [91, 0, False, None], 'c': 'x', 'd': None, 'e': [1, 2, False]}
+    path.write_text(json.dumps({'places': places}))
+    assert fh.Geocoder().known == {'a': (1.0, 2.0, False, '80214'), 'd': None}
+
+
+def test_geocoder_waits_between_requests(isolated_home, monkeypatch, fake_geocode):
+    naps: list[float] = []
+    monkeypatch.setattr(fh, 'GEOCODE_INTERVAL_SECONDS', 1.1)
+    monkeypatch.setattr(fh.time, 'monotonic', lambda: 100.0)
+    monkeypatch.setattr(fh.time, 'sleep', naps.append)
+    geocoder = fh.Geocoder()
+    for query in ('a', 'b', 'c', 'a'):
+        geocoder.locate(query)
+    assert naps == [1.1, 1.1]
+
+
+def test_geocoder_does_not_cache_failures_and_stops_after_repeated_ones(isolated_home, monkeypatch, capsys):
+    asked: list[str] = []
+
+    def failing_request(query):
+        asked.append(query)
+        raise fh.FetchError(f'geocoding {query!r} failed (URLError: down)')
+
+    monkeypatch.setattr(fh, 'request_geocode', failing_request)
+    monkeypatch.setattr(fh, 'GEOCODE_INTERVAL_SECONDS', 0)
+    geocoder = fh.Geocoder()
+    assert [geocoder.locate(query) for query in 'abcde'] == [None] * 5
+    geocoder.save()
+
+    assert asked == ['a', 'b', 'c']
+    assert geocoder.known == {}
+    assert not (isolated_home / '.cache' / 'find_housing' / 'geocode.json').exists()
+    assert 'geocoding stopped after repeated failures' in capsys.readouterr().err
+
+
+class _Reply:
+    def __init__(self, body: str):
+        self.body = body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *error):
+        return False
+
+    def read(self) -> bytes:
+        return self.body.encode('utf-8')
+
+
+def test_request_geocode_follows_the_nominatim_usage_policy(monkeypatch):
+    requests = []
+
+    def fake_urlopen(request, timeout):
+        requests.append(request)
+        return _Reply(
+            '[{"lat": "39.74", "lon": "-105.07", "class": "place", "type": "house",'
+            ' "address": {"postcode": "80214-1234"}}]'
+        )
+
+    monkeypatch.setattr(fh.urllib.request, 'urlopen', fake_urlopen)
+    assert fh.request_geocode('1205 yukon st, lakewood, co 80214') == (39.74, -105.07, False, '80214')
+    assert fh.request_geocode('80214') == (39.74, -105.07, False, '80214')
+
+    street, zip_code = (urlparse(request.full_url) for request in requests)
+    assert (street.scheme, street.netloc, street.path) == ('https', 'nominatim.openstreetmap.org', '/search')
+    assert parse_qs(street.query) == {
+        'format': ['json'], 'limit': ['1'], 'countrycodes': ['us'], 'addressdetails': ['1'],
+        'q': ['1205 yukon st, lakewood, co 80214'],
+    }
+    assert parse_qs(zip_code.query)['postalcode'] == ['80214']
+    assert [dict(request.header_items()) for request in requests] == [{'User-agent': 'find-housing/1.0'}] * 2
+
+
+@pytest.mark.parametrize(
+    ('reply', 'place'),
+    [
+        ('[]', None),
+        ('[{"lat": "39.7", "lon": "-105.0", "class": "building", "type": "apartments"}]', (39.7, -105.0, False, None)),
+        ('[{"lat": "39.7", "lon": "-105.0", "class": "highway", "type": "residential"}]', (39.7, -105.0, True, None)),
+        ('[{"lat": "39.7", "lon": "-105.0", "class": "place", "type": "postcode"}]', (39.7, -105.0, True, None)),
+        ('[{"lat": "39.7", "lon": "-105.0", "class": "boundary", "type": "administrative"}]', (39.7, -105.0, True, None)),
+    ],
+)
+def test_request_geocode_tells_buildings_from_streets_and_areas(monkeypatch, reply, place):
+    monkeypatch.setattr(fh.urllib.request, 'urlopen', lambda request, timeout: _Reply(reply))
+    assert fh.request_geocode('somewhere') == place
+
+
+@pytest.mark.parametrize(
+    'reply', ['<html>', '{"error": "busy"}', '[{"lat": "north", "lon": "1"}]', '[{"lat": "95", "lon": "1"}]'],
+)
+def test_request_geocode_raises_fetch_error_on_unusable_replies(monkeypatch, reply):
+    monkeypatch.setattr(fh.urllib.request, 'urlopen', lambda request, timeout: _Reply(reply))
+    with pytest.raises(fh.FetchError):
+        fh.request_geocode('somewhere')
+
+
+def test_request_geocode_raises_fetch_error_when_the_network_fails(monkeypatch):
+    def refuse(request, timeout):
+        raise OSError('connection refused')
+
+    monkeypatch.setattr(fh.urllib.request, 'urlopen', refuse)
+    with pytest.raises(fh.FetchError, match='connection refused'):
+        fh.request_geocode('somewhere')
+
+
+def test_locate_listing_prefers_a_building_over_a_street_and_a_street_over_the_zip(isolated_home, monkeypatch):
+    answers = {
+        '1205 yukon st, lakewood, co 80214': (39.70, -105.08, True, None),
+        'the grove, lakewood, co 80214': (39.71, -105.09, False, None),
+        '80214': (39.74, -105.07, True, None),
+    }
+    asked: list[str] = []
+    monkeypatch.setattr(fh, 'request_geocode', lambda query: asked.append(query) or answers.get(query))
+    monkeypatch.setattr(fh, 'GEOCODE_INTERVAL_SECONDS', 0)
+    grove = fh.listing_from_dict({**MAP_LISTINGS[2], 'body': 'Visit us at 1205 Yukon St today.'})
+
+    assert fh.locate_listing(grove, None, fh.Geocoder()) == ('The Grove, Lakewood, CO 80214', (39.71, -105.09, False, None))
+    del answers['the grove, lakewood, co 80214']
+    asked.clear()
+    assert fh.locate_listing(grove, None, fh.Geocoder()) == (
+        '1205 Yukon St, Lakewood, CO 80214', (39.70, -105.08, True, None),
+    )
+    assert '80214' not in asked
+    del answers['1205 yukon st, lakewood, co 80214']
+    assert fh.locate_listing(grove, None, fh.Geocoder()) == ('ZIP 80214', (39.74, -105.07, True, None))
+    answers.clear()
+    assert fh.locate_listing(grove, None, fh.Geocoder()) is None
+
+
+def test_locate_listing_retries_a_street_without_its_direction(isolated_home, monkeypatch):
+    directed, plain = '888 n logan st, denver, co 80203', '888 logan st, denver, co 80203'
+    answers = {directed: (39.72, -104.98, True, '80203'), plain: (39.73, -104.98, False, '80203')}
+    monkeypatch.setattr(fh, 'request_geocode', lambda query: answers.get(query))
+    monkeypatch.setattr(fh, 'GEOCODE_INTERVAL_SECONDS', 0)
+    listing = fh.Listing(source='realtor', title='888 N Logan St Apt 6I', location='Denver, CO')
+
+    found = fh.locate_listing(listing, '80203', fh.Geocoder())
+    assert found == ('888 N Logan St, Denver, CO 80203', (39.73, -104.98, False, '80203'))
+
+    (isolated_home / '.cache' / 'find_housing' / 'geocode.json').unlink(missing_ok=True)
+    answers[plain] = (39.70, -104.98, False, '80209')
+    assert fh.locate_listing(listing, '80203', fh.Geocoder())[1] == (39.72, -104.98, True, '80203')
+    answers[plain] = (39.73, -104.98, True, '80203')
+    assert fh.locate_listing(listing, '80203', fh.Geocoder())[1] == (39.72, -104.98, True, '80203')
+
+
+def test_from_json_maps_listings_one_pin_per_building(isolated_home, tmp_path, fake_geocode, capsys):
+    output = tmp_path / 'map.html'
+    source = _listing_file(tmp_path, filter={'rules': 'by hand'})
+    assert fh.main(['--source', source, '--format', 'map', '--output', str(output)]) == 0
+
+    captured = capsys.readouterr()
+    assert captured.out == ''
+    assert 'mapped 2 listing(s) exactly and 1 approximately on 2 pin(s); 1 not mapped' in captured.err
+    page = output.read_text()
+    data = _map_data(page)
+    assert data['city'] == 'denver'
+    assert data['pins'] == [
+        {'lat': 39.55, 'lon': -104.97, 'approximate': False, 'listings': [0, 1],
+         'place': '8305 Harvest Ln, Highlands Ranch, CO 80126'},
+        {'lat': 39.74, 'lon': -105.07, 'approximate': True, 'listings': [2], 'place': 'ZIP 80214'},
+    ]
+    assert data['unmapped'] == [3]
+    assert [listing['title'] for listing in data['listings']] == [item['title'] for item in MAP_LISTINGS]
+    assert (data['listings'][0]['area'], data['listings'][0]['flags']) == ('Highlands Ranch', ['garage'])
+    assert (data['listings'][1]['area'], data['listings'][1]['flags']) == (None, [])
+    assert 'sqft_source' not in data['listings'][0]
+    assert fake_geocode.count(HARVEST_QUERY) == 1
+
+
+def test_map_page_is_standalone_and_escapes_listing_text(isolated_home, tmp_path, fake_geocode, capsys):
+    assert fh.main(['--source', _listing_file(tmp_path), '--format', 'map', '--output', '-']) == 0
+    page = capsys.readouterr().out
+
+    assert '__DATA__' not in page and '__NONCE__' not in page and '__POLICY__' not in page
+    assert '</script><b>' not in page
+    assert _map_data(page)['listings'][2]['body'] == 'Tour The Grove </script><b>today</b>.'
+    nonce = re.search(r"script-src 'nonce-([\w-]+)'", page).group(1)
+    assert page.count(f'nonce="{nonce}"') == 4
+    assert 'https://tile.openstreetmap.org/{z}/{x}/{y}.png' in page
+    assert 'img-src https://tile.openstreetmap.org data:' in page
+    assert '<meta name="referrer" content="origin">' in page
+    assert 'OpenStreetMap</a> contributors' in page
+    assert re.findall(r'<(?:link|script)[^>]*(?:src|href)="(https?://[^"]+)"', page) == [
+        'https://unpkg.com/leaflet@1.9.4/dist/leaflet.css', 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.js',
+    ]
+
+
+def test_second_map_run_needs_no_geocoding_request(isolated_home, tmp_path, fake_geocode, capsys):
+    argv = ['--source', _listing_file(tmp_path), '--format', 'map', '--output', str(tmp_path / 'map.html')]
+    assert fh.main(argv) == 0
+    requests = len(fake_geocode)
+    assert requests > 0
+    assert fh.main(argv) == 0
+    assert len(fake_geocode) == requests
+    assert capsys.readouterr().err.count('mapped 2 listing(s) exactly and 1 approximately') == 2
+
+
+def test_map_survives_geocoding_failures(isolated_home, tmp_path, monkeypatch, capsys):
+    def failing_request(query):
+        raise fh.FetchError('geocoding failed (URLError: down)')
+
+    monkeypatch.setattr(fh, 'request_geocode', failing_request)
+    monkeypatch.setattr(fh, 'GEOCODE_INTERVAL_SECONDS', 0)
+    assert fh.main(['--source', _listing_file(tmp_path), '--format', 'map', '--output', '-']) == 0
+
+    captured = capsys.readouterr()
+    data = _map_data(captured.out)
+    assert (data['pins'], data['unmapped']) == ([], [0, 1, 2, 3])
+    assert 'mapped 0 listing(s) exactly and 0 approximately on 0 pin(s); 4 not mapped' in captured.err
+
+
+def test_rent_bands_colour_the_pins(isolated_home, tmp_path, fake_geocode, capsys):
+    source = _listing_file(tmp_path)
+    assert fh.main(['--source', source, '--format', 'map', '--output', '-', '--rent-bands', '1800,1500']) == 0
+    data = _map_data(capsys.readouterr().out)
+    assert [band['max'] for band in data['bands']] == [1500, 1800]
+    assert len({*(band['color'] for band in data['bands']), data['aboveColor']}) == 3
+
+    assert fh.main(['--source', source, '--format', 'map', '--output', '-']) == 0
+    assert [band['max'] for band in _map_data(capsys.readouterr().out)['bands']] == [1450, 1650]
+
+
+@pytest.mark.parametrize(
+    ('rents', 'bands'),
+    [
+        ([], ()),
+        ([1500], (1500,)),
+        ([1500, 1500, 1500], (1500,)),
+        ([1000, 1200, 1400, 1600, 1800], (1200, 1400, 1600)),
+        ([1210, 1220, 1230, 1240, 2000], (1200, 1250)),
+        ([1490, 1500, 1510], (1500,)),
+    ],
+)
+def test_derive_rent_bands_uses_rounded_quartiles(rents, bands):
+    assert fh.derive_rent_bands(rents) == bands
+
+
+@pytest.mark.parametrize('raw', ['', 'cheap', '0,1500', '-5', '1,2,3,4,5,6'])
+def test_malformed_rent_bands_exit_2(capsys, raw):
+    err = _run_malformed(capsys, '--source', 'x.json', '--format', 'map', f'--rent-bands={raw}')
+    assert 'rent bands' in err
+
+
+def test_rent_bands_need_the_map_format(capsys):
+    assert '--rent-bands needs --format map' in _run_malformed(capsys, '--city', 'austin', '--rent-bands', '1500')
+
+
+@pytest.mark.parametrize(
+    ('option', 'message'),
+    [
+        (['--watch'], '--watch and --new-only need site sources only'),
+        (['--new-only', '--source', 'realtor', '--city', 'denver'], '--watch and --new-only need site sources only'),
+        (['--draw'], '--draw needs a site source to search'),
+    ],
+)
+def test_file_sources_reject_watching_and_drawing(capsys, option, message):
+    assert message in _run_malformed(capsys, '--source', 'x.json', *option)
+
+
+def test_from_json_flag_is_gone(capsys):
+    assert 'unrecognized arguments: --from-json' in _run_malformed(capsys, '--from-json', 'x.json')
+
+
+def test_from_json_prints_the_listings_as_table_and_json(tmp_path, capsys):
+    source = _listing_file(tmp_path)
+    assert fh.main(['--source', source]) == 0
+    rows = capsys.readouterr().out.splitlines()
+    assert len(rows) == 5 and '8305 Harvest Ln # 1-8319' in rows[1]
+
+    payload = _json_run(capsys, '--source', source)
+    assert (payload['city'], payload['count'], payload['page']) == ('denver', 4, 1)
+    assert payload['listings'][0]['fit'] == MAP_LISTINGS[0]['fit']
+    assert all('fit' not in listing and 'sqft_source' not in listing for listing in payload['listings'][1:])
+
+
+@pytest.mark.parametrize(
+    ('content', 'message'),
+    [
+        (None, 'cannot read the listings'),
+        ('{not json', 'cannot read the listings'),
+        ('[1, 2]', 'holds no "listings" list'),
+        ('{"listings": {}}', 'holds no "listings" list'),
+        ('{"listings": [{"source": "realtor"}, {"title": "no source"}]}', 'listing 2 is not usable'),
+        ('{"listings": [{"source": "realtor", "rent": "cheap"}]}', 'listing 1 is not usable'),
+    ],
+)
+def test_unusable_listing_file_exits_1(tmp_path, capsys, content, message):
+    path = tmp_path / 'listings.json'
+    if content is not None:
+        path.write_text(content)
+    assert fh.main(['--source', str(path), '--format', 'map']) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ''
+    assert message in captured.err and 'Traceback' not in captured.err
+
+
+def test_unwritable_output_exits_1(isolated_home, tmp_path, fake_geocode, capsys):
+    target = tmp_path / 'missing' / 'map.html'
+    assert fh.main(['--source', _listing_file(tmp_path), '--format', 'map', '--output', str(target)]) == 1
+    assert 'cannot write' in capsys.readouterr().err
+
+
+def test_missing_map_template_exits_1(isolated_home, tmp_path, monkeypatch, fake_geocode, capsys):
+    monkeypatch.setattr(fh, 'MAP_PAGE', tmp_path / 'gone.html')
+    assert fh.main(['--source', _listing_file(tmp_path), '--format', 'map']) == 1
+    assert 'cannot read the map page' in capsys.readouterr().err
+
+
+def test_search_results_can_be_mapped_into_a_file(isolated_home, tmp_path, fake_realtor, fake_geocode, capsys):
+    output = tmp_path / 'map.html'
+    assert fh.main([*SEARCH, '--format', 'map', '--output', str(output)]) == 0
+    captured = capsys.readouterr()
+    data = _map_data(output.read_text())
+    assert captured.out == ''
+    assert data['city'] == 'san francisco'
+    assert len(data['listings']) == len(data['unmapped']) > 0
+    assert f'wrote {output}' in captured.err
+
+
+def test_output_writes_json_to_a_file(isolated_home, tmp_path, fake_realtor, capsys):
+    output = tmp_path / 'listings.json'
+    assert fh.main([*SEARCH, '--format', 'json', '--output', str(output)]) == 0
+    assert capsys.readouterr().out == ''
+    payload = json.loads(output.read_text())
+    assert payload['count'] == len(payload['listings']) > 0
+
+    assert fh.main(['--source', str(output), '--format', 'json']) == 0
+    assert json.loads(capsys.readouterr().out)['listings'] == payload['listings']
+
+
+def test_geocode_cache_survives_the_pruning_of_search_results(isolated_home, fake_realtor, fake_geocode, capsys):
+    geocoder = fh.Geocoder()
+    geocoder.locate('80214')
+    geocoder.save()
+    old = time.time() - fh.CACHE_MAX_AGE_SECONDS - 60
+    os.utime(geocoder.path, (old, old))
+
+    assert fh.main(SEARCH) == 0
+    assert geocoder.path.is_file()
+
+
+def test_from_json_map_works_without_third_party_deps(tmp_path):
+    result = _run_without_deps('--source', _listing_file(tmp_path, listings=[]), '--format', 'map', '--output', '-')
+    assert result.returncode == 0, result.stderr
+    assert _map_data(result.stdout)['listings'] == []
+    assert 'mapped 0 listing(s) exactly and 0 approximately on 0 pin(s); 0 not mapped' in result.stderr
+
+
+def test_map_without_output_is_served_and_opened_in_the_browser(
+    isolated_home, tmp_path, fake_geocode, browser, monkeypatch, capsys,
+):
+    seen: dict = {}
+
+    def act(url):
+        seen['page'] = _map_request(url)
+        seen['other'] = _map_request(url, path='/')[0]
+
+    opened = browser(act)
+    waited: list[bool] = []
+    monkeypatch.setattr(fh, 'wait_for_interrupt', lambda: waited.append(True))
+    assert fh.main(['--source', _listing_file(tmp_path), '--format', 'map']) == 0
+
+    captured = capsys.readouterr()
+    assert captured.out == ''
+    assert re.fullmatch(r'http://127\.0\.0\.1:\d+/[\w-]{20,}/', opened[0])
+    assert f'showing the map at {opened[0]} (press Ctrl+C to stop' in captured.err
+    assert waited == [True]
+    status, page, headers = seen['page']
+    assert status == 200 and len(_map_data(page)['listings']) == 4
+    assert headers['Content-Type'] == 'text/html; charset=utf-8' and headers['Cache-Control'] == 'no-store'
+    assert seen['other'] == 404
+    with pytest.raises(OSError):
+        _map_request(opened[0])
+
+
+def test_map_without_a_browser_names_the_address(isolated_home, tmp_path, fake_geocode, browser, monkeypatch, capsys):
+    browser(lambda url: False)
+    monkeypatch.setattr(fh, 'wait_for_interrupt', lambda: None)
+    assert fh.main(['--source', _listing_file(tmp_path), '--format', 'map']) == 0
+    assert 'no browser could be started; open that address by hand' in capsys.readouterr().err
+
+
+def test_wait_for_interrupt_returns_on_ctrl_c(monkeypatch):
+    class Interrupted:
+        def wait(self):
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(fh.threading, 'Event', Interrupted)
+    assert fh.wait_for_interrupt() is None
+
+
+@pytest.mark.parametrize(
+    'argv', [['--list-sources'], ['--list-areas'], ['--list-saved'], ['--city', 'denver', '--check-args']],
+)
+def test_output_file_takes_what_any_action_prints(isolated_home, tmp_path, capsys, argv):
+    assert fh.main(argv) == 0
+    printed = capsys.readouterr().out
+    target = tmp_path / 'out.txt'
+
+    assert fh.main([*argv, '--output', str(target)]) == 0
+    captured = capsys.readouterr()
+    assert captured.out == '' and f'wrote {target}' in captured.err
+    if argv[-1] == '--check-args':
+        assert json.loads(target.read_text())['output'] == str(target)
+    else:
+        assert target.read_text() == printed
+
+    assert fh.main([*argv, '--output', str(tmp_path / 'missing' / 'out.txt')]) == 1
+    assert 'error: cannot write' in capsys.readouterr().err
+
+
+def test_search_filters_apply_to_the_listings_of_a_file(tmp_path, capsys):
+    source = _listing_file(tmp_path)
+    kept = _json_run(capsys, '--source', f'j:{source}', '--max-rent', '1650')['listings']
+    assert [item['rent'] for item in kept] == [1450, 1650, None]
+    assert _json_run(capsys, '--source', source, '--min-bedrooms', '3', '--property-type', 'house')['count'] == 3
+
+    word = MAP_LISTINGS[2]['title'].split()[0]
+    assert [item['title'] for item in _json_run(capsys, '--source', source, '--query', word)['listings']] == [
+        item['title'] for item in MAP_LISTINGS if word.lower() in ' '.join(
+            filter(None, (item['title'], item.get('location'), item.get('body')))).lower()
+    ]
+
+    paged = _json_run(capsys, '--source', source, '--limit', '3', '--page', '2')
+    assert (paged['count'], paged['page'], paged['next_page']) == (1, 2, None)
+
+
+def test_file_and_site_sources_combine_and_drop_repeats(tmp_path, fake_realtor, capsys):
+    site = _json_run(capsys, *SEARCH)['listings']
+    first = {**site[0], 'review': {'status': 'included', 'rating': 4, 'notes': ' near the park ', 'bogus': 1}}
+    extra = {'source': 'craigslist', 'title': 'Carriage house', 'rent': 1200}
+    source = _listing_file(tmp_path, listings=[first, extra])
+
+    payload = _json_run(capsys, *SEARCH, '--source', 'realtor', '--source', source)
+    assert payload['count'] == len(site) + 1
+    assert [item['url'] for item in payload['listings'][:len(site)]] == [item['url'] for item in site]
+    assert payload['listings'][0]['review'] == {
+        'status': 'included', 'rating': 4, 'notes': 'near the park', 'updated': '',
+    }
+    assert payload['listings'][-1]['title'] == 'Carriage house'
+
+    flipped = _json_run(capsys, '--city', 'san francisco', '--source', source, '--source', 'realtor')
+    assert [item['title'] for item in flipped['listings'][:2]] == [first['title'], 'Carriage house']
+    assert flipped['count'] == len(site) + 1
+
+
+def test_area_opens_the_map_of_a_file_with_that_area_as_its_filter(isolated_home, tmp_path, fake_geocode, capsys):
+    page = tmp_path / 'map.html'
+    source = _listing_file(tmp_path)
+    assert fh.main(['--source', source, '--area', TRIANGLE, '--format', 'map', '--output', str(page)]) == 0
+    data = _map_data(page.read_text())
+    assert data['area'] == [list(point) for point in TRIANGLE_POINTS]
+    assert len(data['listings']) == len(MAP_LISTINGS)  # nothing is dropped: the page hides what lies outside
+    assert 'not limited by the search area' not in capsys.readouterr().err
+
+    assert fh.main(['--source', source, '--format', 'map', '--output', str(page)]) == 0
+    assert _map_data(page.read_text())['area'] is None
+
+
+def test_area_drops_file_listings_placed_outside_it(isolated_home, tmp_path, capsys):
+    placed = [
+        {**MAP_LISTINGS[0], 'place': dict(zip(('lat', 'lon'), INSIDE_TRIANGLE))},
+        {**MAP_LISTINGS[1], 'place': dict(zip(('lat', 'lon'), OUTSIDE_TRIANGLE))},
+        MAP_LISTINGS[2],
+    ]
+    found = _json_run(capsys, '--source', _listing_file(tmp_path, listings=placed), '--area', TRIANGLE)
+    assert [item['title'] for item in found['listings']] == [placed[0]['title'], placed[2]['title']]
+
+    fh.main(['--source', _listing_file(tmp_path, listings=placed), '--area', TRIANGLE])
+    assert '1 listing(s) from files have no stored position' in capsys.readouterr().err
+
+
+def test_file_sources_need_no_city_but_a_given_city_is_checked(tmp_path, capsys):
+    source = _listing_file(tmp_path)
+    assert _json_run(capsys, '--source', source, '--city', 'boulder')['city'] == 'boulder'
+    assert '--city must not be empty' in _run_malformed(capsys, '--source', source, '--city', ' ')
+    assert '--city is required' in _run_malformed(capsys, '--source', source, '--source', 'realtor')
+
+
+def test_map_page_is_a_source_that_keeps_positions_and_reviews(isolated_home, tmp_path, fake_geocode, capsys):
+    reviewed = [dict(item) for item in MAP_LISTINGS]
+    reviewed[1]['review'] = {'status': 'excluded', 'rating': None, 'notes': 'too far', 'updated': '2026-11-01T00:00:00'}
+    page = tmp_path / 'first.html'
+    assert fh.main(['--source', _listing_file(tmp_path, listings=reviewed), '--format', 'map', '--output', str(page)]) == 0
+    first = _map_data(page.read_text())
+    asked = len(fake_geocode)
+    capsys.readouterr()
+
+    again = tmp_path / 'second.html'
+    assert fh.main(['--source', f'map:{page}', '--format', 'map', '--output', str(again)]) == 0
+    second = _map_data(again.read_text())
+    assert len(fake_geocode) == asked
+    assert (second['city'], second['pins'], second['unmapped']) == (first['city'], first['pins'], first['unmapped'])
+    assert [item['key'] for item in second['listings']] == [item['key'] for item in first['listings']]
+    assert second['listings'][1]['review']['notes'] == 'too far'
+    assert second['listings'][0]['area'] == first['listings'][0]['area']
+    assert second['live'] is False
+
+    exported = _json_run(capsys, '--source', str(page))['listings']
+    placed = first['pins'][0]
+    assert exported[placed['listings'][0]]['place'] == {
+        'lat': placed['lat'], 'lon': placed['lon'], 'approximate': placed['approximate'], 'label': placed['place'],
+    }
+    assert exported[1]['review']['status'] == 'excluded'
+
+
+@pytest.mark.parametrize(
+    ('content', 'message'),
+    [('<html></html>', 'holds no map data'), ('<script id="data" type="application/json">[1]</script>', 'holds no "listings" list')],
+)
+def test_unusable_map_source_is_an_error(tmp_path, capsys, content, message):
+    page = tmp_path / 'page.html'
+    page.write_text(content)
+    assert fh.main(['--source', str(page)]) == 1
+    assert message in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ('raw', 'kept'),
+    [
+        ({'status': 'included'}, {'status': 'included', 'rating': None, 'notes': '', 'updated': ''}),
+        ({'status': 'maybe', 'rating': 5.0, 'updated': 'x'}, {'status': None, 'rating': 5, 'notes': '', 'updated': 'x'}),
+        ({'rating': 6, 'notes': '  keep  '}, {'status': None, 'rating': None, 'notes': 'keep', 'updated': ''}),
+        ({'rating': True, 'notes': 3, 'status': None}, None),
+        ('excluded', None),
+    ],
+)
+def test_review_keeps_only_valid_parts(raw, kept):
+    assert fh._review(raw) == kept
+
+
+def test_reviews_are_stored_shown_and_removed(isolated_home, tmp_path, fake_geocode, capsys):
+    key = MAP_LISTINGS[0]['url']
+    stored = fh.save_review(key, {'status': 'included', 'rating': 3, 'notes': 'x' * 3000})
+    assert (stored['status'], stored['rating'], len(stored['notes'])) == ('included', 3, 2000)
+    assert stored['updated'] and fh.load_reviews() == {key: stored}
+    assert oct(fh.reviews_path().stat().st_mode & 0o777) == '0o600'
+
+    older = [dict(item) for item in MAP_LISTINGS]
+    older[0]['review'] = {'status': 'excluded', 'updated': '2000-01-01T00:00:00'}
+    older[1]['review'] = {'rating': 2}
+    assert fh.main(['--source', _listing_file(tmp_path, listings=older), '--format', 'map', '--output', '-']) == 0
+    shown = _map_data(capsys.readouterr().out)['listings']
+    assert shown[0]['review'] == stored and shown[1]['review']['rating'] == 2 and shown[2]['review'] is None
+
+    assert fh.save_review(key, {'notes': '  '}) is None
+    assert fh.load_reviews() == {}
+
+
+def test_unreadable_review_store_only_warns(isolated_home, tmp_path, fake_geocode, capsys):
+    fh.reviews_path().parent.mkdir(parents=True)
+    fh.reviews_path().write_text('{broken')
+    assert fh.main(['--source', _listing_file(tmp_path), '--format', 'map', '--output', '-']) == 0
+    captured = capsys.readouterr()
+    assert 'stored reviews are not shown' in captured.err
+    assert _map_data(captured.out)['listings'][0]['review'] is None
+
+
+def _post(url: str, path: str, payload, raw: bytes | None = None):
+    body = json.dumps(payload).encode() if raw is None else raw
+    status, text, _ = _map_request(url, 'POST', path, body, {'Content-Type': 'application/json'})
+    return status, json.loads(text)
+
+
+def test_served_map_stores_reviews_and_saves_listings(isolated_home, tmp_path, fake_geocode, browser, monkeypatch, capsys):
+    keys = [item['url'] for item in MAP_LISTINGS]
+    seen: dict = {}
+
+    def act(url):
+        seen['live'] = _map_data(_map_request(url)[1])['live']
+        seen['review'] = _post(url, 'review', {'key': keys[0], 'status': 'included', 'rating': 5, 'notes': 'yes'})
+        seen['cleared'] = _post(url, 'review', {'key': keys[1], 'notes': ''})
+        seen['unknown'] = _post(url, 'review', {'key': 'https://elsewhere.example/', 'status': 'included'})
+        seen['save'] = _post(url, 'save', {'keys': [keys[0], keys[2], keys[0]]})
+        seen['bad save'] = _post(url, 'save', {'keys': []})
+        seen['not json'] = _post(url, 'save', None, raw=b'{')
+        seen['large'] = _post(url, 'review', None, raw=b' ' * (fh.DRAW_MAX_BODY_BYTES + 1))
+        seen['elsewhere'] = _post(url, '/review', {})
+        seen['state'] = json.loads(_map_request(url, path='state')[1])
+
+    browser(act)
+    monkeypatch.setattr(fh, 'wait_for_interrupt', lambda: None)
+    assert fh.main(['--source', _listing_file(tmp_path), '--format', 'map']) == 0
+
+    assert seen['live'] is True
+    status, reply = seen['review']
+    assert status == 200 and (reply['review']['status'], reply['review']['rating']) == ('included', 5)
+    assert seen['cleared'] == (200, {'review': None})
+    assert seen['unknown'] == (400, {'error': 'no such listing on this map'})
+    assert seen['bad save'][0] == 400 and seen['not json'][0] == 400 and seen['large'][0] == 400
+    assert seen['elsewhere'] == (404, {'error': 'not found'})
+    status, reply = seen['save']
+    assert status == 200 and set(reply['saved']) == {keys[0], keys[2]} and all(reply['saved'].values())
+    assert set(fh.load_reviews()) == {keys[0]}
+    assert seen['state']['reviews'] == {keys[0]: seen['review'][1]['review'], keys[1]: None}
+    assert seen['state']['saved'] == reply['saved']
+    assert [listing.url for listing in fh.load_saved()] == [keys[0], keys[2]]
+
+
+def test_served_map_reports_a_store_it_cannot_write(isolated_home, tmp_path, fake_geocode, browser, monkeypatch, capsys):
+    seen: dict = {}
+
+    def act(url):
+        fh.reviews_path().write_text('{broken')
+        seen['review'] = _post(url, 'review', {'key': MAP_LISTINGS[0]['url'], 'status': 'excluded'})
+
+    browser(act)
+    monkeypatch.setattr(fh, 'wait_for_interrupt', lambda: None)
+    fh.reviews_path().parent.mkdir(parents=True)
+    assert fh.main(['--source', _listing_file(tmp_path), '--format', 'map']) == 0
+    status, reply = seen['review']
+    assert status == 500 and 'fix or remove it' in reply['error']
+
+
+def test_map_page_has_the_menu_sections_and_tools(isolated_home, tmp_path, fake_geocode, capsys):
+    assert fh.main(['--source', _listing_file(tmp_path), '--format', 'map', '--output', '-']) == 0
+    page = capsys.readouterr().out
+    for section in ('section-summary', 'section-filters', 'section-legend', 'section-listings'):
+        assert f'<section class="section" id="{section}">' in page
+    for control in (
+        'collapse', 'resizer', 'scroller', 'active', 'min-rent', 'max-rent', 'min-sqft', 'max-sqft', 'min-bedrooms',
+        'max-bedrooms', 'min-bathrooms', 'max-bathrooms', 'search', 'keep-unknown', 'marked-included', 'marked-excluded',
+        'tool-hand', 'tool-select', 'tool-draw', 'fit', 'import', 'export-json', 'export-csv', 'save', 'context', 'sort',
+    ):
+        assert f'id="{control}"' in page
+    assert 'zoomControl: false' in page and "connect-src 'self'" in page
+    assert 'stays in when that filter is set' not in page
+    assert 'section-actions' not in page and 'id="hint"' not in page
+    for control in ('settings', 'settings-panel', 'set-focus', 'set-popup', 'set-link', 'set-fade', 'set-snap', 'list'):
+        assert f'id="{control}"' in page
+    assert '<details' not in page and 'position: sticky' not in page  # cards scroll whole, in the area below the heading

@@ -1,0 +1,2058 @@
+<!doctype html>
+<!-- Map page of find_housing.py --format map. The script fills in the three placeholders and writes one HTML file. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="__POLICY__">
+<meta name="referrer" content="origin">
+<title>Rental map</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+      integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="anonymous" nonce="__NONCE__">
+<style nonce="__NONCE__">
+  /* Layout: a side menu beside the map. The menu has a fixed heading and below it a scroll area with a stack of
+     cards (summary, filters, legend, listings). The cards move as whole units, without a scrollbar, and snap to
+     their tops; the listings card is as tall as the room it gets and scrolls its own list. The menu width is
+     dragged at its edge. The map carries three toolbars: tools (top left), files and settings (top right) and,
+     while there is a selection or a drawn area, their actions (bottom). At phone width the menu sits above the map. */
+  :root {
+    color-scheme: light dark;
+    --ground: #e9ecf0;
+    --surface: #ffffff;
+    --sunken: #f1f3f6;
+    --text: #1f2328;
+    --muted: #5c6470;
+    --border: #d5d9df;
+    --link: #1a56b0;
+    --accent: #1f4f9c;
+    --on-accent: #ffffff;
+    --good: #1a7f4b;
+    --bad: #b3261e;
+    --star: #b7791f;
+    --unknown: #6b7280;
+    --raise: 0 1px 2px rgb(0 0 0 / 10%), 0 3px 10px rgb(0 0 0 / 10%);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --ground: #15181c;
+      --surface: #252a31;
+      --sunken: #1c2026;
+      --text: #eceff3;
+      --muted: #a9b1bc;
+      --border: #454c56;
+      --link: #8ab4f8;
+      --accent: #8ab4f8;
+      --on-accent: #14181d;
+      --good: #6fd39b;
+      --bad: #ff9a92;
+      --star: #f2c14e;
+      --unknown: #9aa3ae;
+      --raise: 0 0 0 1px rgb(255 255 255 / 6%), 0 4px 14px rgb(0 0 0 / 55%);
+    }
+  }
+  html, body { height: 100%; margin: 0; overflow: hidden; }
+  body {
+    display: grid;
+    grid-template-columns: var(--menu-width, 360px) minmax(0, 1fr);
+    font: 14px/1.4 system-ui, sans-serif;
+    color: var(--text);
+    background: var(--ground);
+  }
+  aside {
+    position: relative;
+    z-index: 1;
+    display: grid;
+    grid-template-rows: auto auto minmax(0, 1fr);
+    min-width: 0;
+    min-height: 0;
+    background: var(--ground);
+    box-shadow: 1px 0 0 var(--border);
+  }
+  header {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--border);
+    background: var(--surface);
+  }
+  h1 { flex: 1; margin: 0; font-size: 17px; line-height: 1.25; text-wrap: balance; overflow-wrap: anywhere; }
+  #problem { margin: 0; padding: 8px 12px; font-size: 13px; color: var(--bad); background: var(--surface); }
+  #scroller {
+    grid-row: 3;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 10px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scroll-padding-top: 10px;
+    /* a card that leaves the scroll area fades out at its edge instead of sliding under the heading */
+    -webkit-mask-image: linear-gradient(to bottom, transparent, #000 10px, #000 calc(100% - 10px), transparent);
+    mask-image: linear-gradient(to bottom, transparent, #000 10px, #000 calc(100% - 10px), transparent);
+  }
+  body.snap #scroller { scroll-snap-type: y proximity; }
+  #scroller, #list { scrollbar-width: none; }
+  #scroller::-webkit-scrollbar, #list::-webkit-scrollbar { display: none; }
+  #resizer {
+    position: absolute;
+    top: 0;
+    right: -4px;
+    bottom: 0;
+    z-index: 3;
+    width: 8px;
+    cursor: col-resize;
+    touch-action: none;
+  }
+  #resizer::after { content: ""; position: absolute; inset: 0 3px; background: transparent; }
+  #resizer:hover::after, #resizer:focus-visible::after, #resizer.dragging::after { background: var(--accent); }
+  .muted { margin: 0; color: var(--muted); font-size: 12px; }
+  .defs { position: absolute; width: 0; height: 0; overflow: hidden; }
+  .glyph {
+    flex: none;
+    width: 16px;
+    height: 16px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 2;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+
+  input, select, button, textarea {
+    box-sizing: border-box;
+    min-width: 0;
+    padding: 5px 8px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    font: inherit;
+    color: var(--text);
+    background: var(--surface);
+  }
+  input[type="number"], input[type="search"], select, textarea { width: 100%; height: 32px; }
+  input[type="number"] { appearance: textfield; }
+  input[type="number"]::-webkit-inner-spin-button { appearance: none; }
+  button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; cursor: pointer; }
+  button:hover:not(:disabled) { border-color: var(--accent); }
+  button:disabled { opacity: 0.5; cursor: default; }
+  button[aria-pressed="true"] { border-color: var(--accent); color: var(--on-accent); background: var(--accent); }
+  button.icon { width: 32px; height: 32px; padding: 0; }
+  .chips { display: flex; flex-wrap: wrap; gap: 4px; margin: 0; padding: 0; list-style: none; }
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 1px 8px;
+    border: 1px solid var(--border);
+    border-radius: 11px;
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    background: var(--sunken);
+  }
+  .chip.area { font-weight: 600; }
+  button.chip.clear { border-color: transparent; color: var(--link); background: none; }
+
+  /* Cards */
+  .section {
+    flex: none;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    border-radius: 10px;
+    background: var(--surface);
+    box-shadow: var(--raise);
+    scroll-snap-align: start;
+  }
+  .section > h2 { margin: 0; font: inherit; }
+  .section:not(.closed) > h2 { box-shadow: 0 1px 0 var(--border); }
+  .fold {
+    justify-content: flex-start;
+    gap: 8px;
+    width: 100%;
+    padding: 9px 12px;
+    border: 0;
+    border-radius: 10px;
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    background: none;
+  }
+  .fold::before {
+    content: "";
+    width: 6px;
+    height: 6px;
+    border: solid var(--muted);
+    border-width: 0 2px 2px 0;
+    transform: rotate(-45deg);
+  }
+  .fold[aria-expanded="true"]::before { transform: rotate(45deg) translate(-1px, -1px); }
+  .fold .badge {
+    margin-left: auto;
+    font-weight: 400;
+    letter-spacing: 0;
+    text-transform: none;
+    font-variant-numeric: tabular-nums;
+    color: var(--muted);
+  }
+  .section > .body { display: grid; gap: 12px; padding: 12px; }
+  .section.closed > .body { display: none; }
+
+  /* Summary card */
+  .tiles { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+  .tile { display: grid; gap: 1px; padding: 8px 10px; border-radius: 8px; background: var(--sunken); }
+  .tile span { font-size: 11px; letter-spacing: 0.04em; text-transform: uppercase; color: var(--muted); }
+  .tile b { font-size: 18px; line-height: 1.2; font-variant-numeric: tabular-nums; }
+  .tile small { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  #stats { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; margin: 0; font-size: 13px; }
+  #stats dt { color: var(--muted); }
+  #stats dd { margin: 0; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+
+  /* Filter card: every group is a label above its controls, on one grid */
+  .fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px 12px; }
+  #filters fieldset { display: grid; align-content: start; gap: 4px; margin: 0; padding: 0; border: 0; min-width: 0; }
+  #filters legend, label.field { padding: 0; font-size: 12px; color: var(--muted); }
+  label.field { display: grid; gap: 4px; }
+  .pair { display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 6px; }
+  .toggles { display: flex; flex-wrap: wrap; gap: 4px; }
+  .toggle, .segments label { position: relative; cursor: pointer; }
+  .toggle input, .segments input { position: absolute; width: 1px; height: 1px; margin: 0; padding: 0; opacity: 0; }
+  .toggle span {
+    display: inline-block;
+    padding: 3px 10px;
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    font-size: 13px;
+    color: var(--text);
+    background: var(--surface);
+  }
+  .toggle input:checked + span, .segments input:checked + span {
+    border-color: var(--accent);
+    color: var(--on-accent);
+    background: var(--accent);
+  }
+  .toggle input:focus-visible + span, .segments input:focus-visible + span { outline: 2px solid #3d6fd6; outline-offset: 2px; }
+  .segments { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .segments span {
+    display: grid;
+    justify-items: center;
+    padding: 4px 2px;
+    border: 1px solid var(--border);
+    margin-left: -1px;
+    font-size: 13px;
+    color: var(--text);
+    background: var(--surface);
+  }
+  .segments label:first-child span { margin-left: 0; border-radius: 6px 0 0 6px; }
+  .segments label:last-child span { border-radius: 0 6px 6px 0; }
+  .segments small { font-size: 11px; font-variant-numeric: tabular-nums; opacity: 0.75; }
+
+  /* Legend card */
+  #legend { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none; font-size: 13px; }
+  #legend button {
+    display: grid;
+    grid-template-columns: 18px 1fr auto;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    padding: 4px 8px;
+    text-align: left;
+    font-variant-numeric: tabular-nums;
+  }
+  #legend button[aria-pressed="true"] { border-color: var(--border); color: var(--text); background: var(--surface); }
+  #legend button[aria-pressed="false"] { opacity: 0.5; text-decoration: line-through; }
+  #legend .bar { grid-column: 1 / -1; height: 3px; border-radius: 2px; background: var(--pin, var(--unknown)); }
+  #keys { display: flex; flex-wrap: wrap; gap: 6px 14px; margin: 0; padding: 0; list-style: none; font-size: 12px; color: var(--muted); }
+  #keys li { display: flex; align-items: center; gap: 6px; }
+
+  .dot {
+    --pin: var(--unknown);
+    display: grid;
+    place-items: center;
+    box-sizing: border-box;
+    width: 26px;
+    height: 26px;
+    border: 2px solid #ffffff;
+    border-radius: 50%;
+    font: 700 12px/1 system-ui, sans-serif;
+    color: #ffffff;
+    text-shadow: 0 0 2px rgb(0 0 0 / 80%);
+    background: var(--pin);
+    box-shadow: 0 1px 4px rgb(0 0 0 / 45%);
+  }
+  .dot.approx { border: 3px dashed var(--pin); color: #1f2328; text-shadow: none; background: #ffffff; }
+  .dot.inc { box-shadow: 0 0 0 3px var(--good), 0 1px 4px rgb(0 0 0 / 45%); }
+  .dot.exc { opacity: 0.45; }
+  .dot.sel { box-shadow: 0 0 0 3px #ffffff, 0 0 0 6px #d6249f; }
+  .dot.hot, .dot.cur { border-color: #1f2328; box-shadow: 0 0 0 3px #ffffff, 0 0 0 6px #1f2328; }
+  .dot.hot { transform: scale(1.2); }
+  body.fading .pin .dot:not(.sel, .hot, .cur) { opacity: 0.3; }
+  .dot.small { flex: none; width: 16px; height: 16px; border-width: 2px; box-shadow: none; }
+  .dot.small:not(.approx) { border-color: var(--border); }
+  .dot.small.inc { box-shadow: 0 0 0 2px var(--good); }
+  .dot.small.sel { box-shadow: 0 0 0 2px #d6249f; }
+
+  /* Listings card */
+  .sorting { display: grid; grid-template-columns: max-content minmax(0, 1fr); align-items: center; gap: 8px; }
+  #rows { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 8px; margin: 0; padding: 0; list-style: none; }
+  #rows > li { min-width: 0; padding: 8px; border: 2px solid transparent; border-radius: 8px; background: var(--sunken); }
+  #rows > li.selected { border-color: #d6249f; }
+  #rows > li.current { border-color: var(--accent); }
+  #rows > li.hot, body.link #rows > li:hover { border-color: var(--text); }
+  body.fading #rows > li:not(.selected, .hot, :hover) { opacity: 0.4; }
+  #section-listings > .body { flex: 1; grid-template-rows: auto minmax(0, 1fr); min-height: 0; }
+  #list { min-height: 0; overflow-y: auto; border-radius: 8px; }
+  #more { width: 100%; margin-top: 8px; }
+  .unit { display: grid; gap: 3px; min-width: 0; }
+  .unit.excluded > :not(.tools) { opacity: 0.55; }
+  .unit .top { display: flex; align-items: start; gap: 8px; }
+  .unit .top input { width: 16px; height: 16px; margin: 2px 0 0; padding: 0; accent-color: var(--accent); }
+  .unit .top .dot { margin-top: 2px; }
+  .unit h2 { flex: 1; margin: 0; font-size: 14px; overflow-wrap: anywhere; }
+  .unit p { margin: 0; }
+  .unit .facts { font-variant-numeric: tabular-nums; }
+  .unit .where { color: var(--muted); font-size: 12px; }
+  .unit .tools { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin-top: 4px; }
+  .unit .tools button { height: 26px; padding: 0 8px; font-size: 12px; }
+  .unit .tools button.icon { width: 26px; padding: 0; }
+  .unit .tools .glyph { width: 14px; height: 14px; }
+  .unit .tools button.yes[aria-pressed="true"] { border-color: var(--good); color: var(--on-accent); background: var(--good); }
+  .unit .tools button.yes[aria-pressed="true"] .glyph { fill: currentColor; }
+  .unit .tools button.no[aria-pressed="true"] { border-color: var(--bad); color: var(--on-accent); background: var(--bad); }
+  .stars { display: inline-flex; margin: 0 auto 0 2px; }
+  .unit .tools .stars button { height: auto; padding: 0 2px; border: 0; font-size: 17px; line-height: 1.2; color: var(--border); background: none; }
+  .unit .tools .stars button[aria-pressed="true"] { color: var(--star); background: none; }
+  .unit textarea { height: auto; min-height: 54px; margin-top: 3px; resize: vertical; }
+  a { color: var(--link); }
+  :focus-visible { outline: 2px solid #3d6fd6; outline-offset: 2px; }
+
+  /* Map and its toolbars */
+  #stage { position: relative; isolation: isolate; min-width: 0; min-height: 0; }
+  #map { position: absolute; inset: 0; }
+  #map.tool, #map.tool .leaflet-interactive { cursor: crosshair; }
+  #map.tool { touch-action: none; }
+  .overlay {
+    position: absolute;
+    z-index: 1000;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+    box-sizing: border-box;
+    max-width: calc(100% - 24px);
+    margin: 0;
+    padding: 5px;
+    border-radius: 10px;
+    background: var(--surface);
+    box-shadow: var(--raise), 0 2px 10px rgb(0 0 0 / 25%);
+  }
+  .overlay button { height: 32px; border-color: transparent; }
+  .overlay button[aria-pressed="true"] { border-color: var(--accent); }
+  .overlay .sep { align-self: stretch; width: 1px; margin: 4px 2px; background: var(--border); }
+  #hotbar { top: 12px; left: 12px; }
+  #filebar { top: 12px; right: 12px; }
+  #toast { top: 60px; left: 12px; max-width: min(320px, calc(100% - 24px)); padding: 8px 12px; font-size: 13px; }
+  #settings-panel { top: 60px; right: 12px; display: grid; gap: 10px; width: min(270px, calc(100% - 24px)); padding: 12px; font-size: 13px; }
+  #settings-panel fieldset { display: grid; gap: 6px; margin: 0; padding: 0; border: 0; }
+  #settings-panel legend { padding: 0 0 2px; font-size: 12px; color: var(--muted); }
+  #settings-panel label { display: flex; align-items: center; gap: 8px; cursor: pointer; }
+  #settings-panel input { width: 16px; height: 16px; margin: 0; padding: 0; accent-color: var(--accent); }
+  /* Leaflet zooms in 0.25 s; shorter reads as immediate */
+  .leaflet-zoom-anim .leaflet-zoom-animated { transition-duration: 0.15s; }
+  #context { bottom: 28px; left: 50%; justify-content: center; transform: translateX(-50%); }
+  #context .label { padding: 0 8px; font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+  #context .label.count { font-weight: 600; color: var(--text); }
+  #context .group { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 4px; }
+  .pin { background: none; border: 0; }
+  .leaflet-popup-content-wrapper, .leaflet-popup-tip { color: var(--text); background: var(--surface); }
+  .leaflet-popup-content { display: grid; gap: 10px; margin: 12px 14px; font: 14px/1.4 system-ui, sans-serif; }
+  .leaflet-popup-content .place { margin: 0; color: var(--muted); font-size: 12px; }
+  .leaflet-popup-content .unit + .unit { padding-top: 10px; border-top: 1px solid var(--border); }
+  .leaflet-container a { color: var(--link); }
+  [hidden] { display: none !important; }
+
+  body.collapsed { grid-template-columns: auto minmax(0, 1fr); }
+  body.collapsed aside > :not(header), body.collapsed h1 { display: none !important; }
+  body.collapsed header { padding: 8px; background: none; box-shadow: none; }
+
+  @media (max-width: 720px) {
+    body, body.collapsed { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(48%, 1fr); }
+    aside { height: 52vh; box-shadow: 0 1px 0 var(--border); }
+    body.collapsed aside { height: auto; }
+    #resizer { display: none; }
+    h1 { font-size: 16px; }
+    body.collapsed h1 { display: block !important; }
+    body.collapsed header { padding: 8px 12px; background: var(--surface); }
+    input[type="number"], input[type="search"], select, textarea { font-size: 16px; }
+    #hotbar button span, #context button span { display: none; }
+    #hotbar button, #context button:not(.text) { width: 32px; padding: 0; }
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .dot { transition: transform 80ms, opacity 80ms, box-shadow 80ms; }
+    #rows > li { transition: border-color 80ms, opacity 80ms; }
+  }
+</style>
+</head>
+<body>
+<svg class="defs" aria-hidden="true">
+  <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 5h16v14H4zM9 5v14"/></symbol>
+  <symbol id="i-move" viewBox="0 0 24 24"><path d="M12 3v18M3 12h18M12 3l-3 3M12 3l3 3M12 21l-3-3M12 21l3-3M3 12l3-3M3 12l3 3M21 12l-3-3M21 12l-3 3"/></symbol>
+  <symbol id="i-select" viewBox="0 0 24 24"><path d="M4 4h16v16H4z" stroke-dasharray="3 3"/></symbol>
+  <symbol id="i-draw" viewBox="0 0 24 24"><path d="M5 17c-3-5 1-12 8-12s9 6 5 11-9 4-13 1zM5 17l-1 4"/></symbol>
+  <symbol id="i-fit" viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/><circle cx="12" cy="12" r="2.5"/></symbol>
+  <symbol id="i-import" viewBox="0 0 24 24"><path d="M12 15V4M8 8l4-4 4 4M4 15v4a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-4"/></symbol>
+  <symbol id="i-json" viewBox="0 0 24 24"><path d="M6 3h8l4 4v14H6zM14 3v4h4M10.5 11c-1 0-1 1-1 1.75s0 1.25-1 1.25c1 0 1 .5 1 1.25s0 1.75 1 1.75M13.5 11c1 0 1 1 1 1.75s0 1.25 1 1.25c-1 0-1 .5-1 1.25s0 1.75-1 1.75"/></symbol>
+  <symbol id="i-csv" viewBox="0 0 24 24"><path d="M4 5h16v14H4zM4 10h16M4 14.5h16M10 5v14"/></symbol>
+  <symbol id="i-save" viewBox="0 0 24 24"><path d="M7 4h10v16l-5-4-5 4z"/></symbol>
+  <symbol id="i-heart" viewBox="0 0 24 24"><path d="M12 20s-7-4.4-7-10a4 4 0 0 1 7-2.6A4 4 0 0 1 19 10c0 5.6-7 10-7 10z"/></symbol>
+  <symbol id="i-ban" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M6.5 6.5l11 11"/></symbol>
+  <symbol id="i-undo" viewBox="0 0 24 24"><path d="M9 6l-4 4 4 4M5 10h9a5 5 0 0 1 0 10h-3"/></symbol>
+  <symbol id="i-note" viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16zM13 7l4 4"/></symbol>
+  <symbol id="i-pin" viewBox="0 0 24 24"><path d="M12 21s-6-5.6-6-10a6 6 0 0 1 12 0c0 4.4-6 10-6 10z"/><circle cx="12" cy="11" r="2"/></symbol>
+  <symbol id="i-all" viewBox="0 0 24 24"><path d="M4 4h16v16H4zM8 12l3 3 5-6"/></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+  <symbol id="i-settings" viewBox="0 0 24 24"><path d="M4 7h9M19 7h1M4 17h1M11 17h9"/><circle cx="16" cy="7" r="3"/><circle cx="8" cy="17" r="3"/></symbol>
+</svg>
+<aside>
+  <header>
+    <h1 id="heading">Rental map</h1>
+    <button id="collapse" class="icon" type="button" aria-expanded="true" title="Hide the menu" aria-label="Hide the menu">
+      <svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-menu"/></svg>
+    </button>
+  </header>
+  <p id="problem" hidden></p>
+  <div id="scroller">
+    <section class="section" id="section-summary">
+      <h2><button class="fold" id="fold-summary" type="button" aria-expanded="true">Summary <span class="badge" id="count" role="status"></span></button></h2>
+      <div class="body">
+        <div id="tiles" class="tiles"></div>
+        <dl id="stats"></dl>
+      </div>
+    </section>
+
+    <section class="section" id="section-filters">
+      <h2><button class="fold" id="fold-filters" type="button" aria-expanded="true">Filters <span class="badge" id="filters-badge"></span></button></h2>
+      <form id="filters" class="body">
+        <ul id="active" class="chips" aria-label="Filters in use" hidden></ul>
+        <div class="fields">
+          <fieldset>
+            <legend>Rent ($)</legend>
+            <div class="pair">
+              <input id="min-rent" type="number" min="0" step="50" inputmode="numeric" aria-label="Minimum rent">
+              <span>–</span>
+              <input id="max-rent" type="number" min="0" step="50" inputmode="numeric" aria-label="Maximum rent">
+            </div>
+          </fieldset>
+          <fieldset>
+            <legend>Size (sqft)</legend>
+            <div class="pair">
+              <input id="min-sqft" type="number" min="0" step="50" inputmode="numeric" aria-label="Minimum size">
+              <span>–</span>
+              <input id="max-sqft" type="number" min="0" step="50" inputmode="numeric" aria-label="Maximum size">
+            </div>
+          </fieldset>
+          <fieldset>
+            <legend>Bedrooms</legend>
+            <div class="pair">
+              <input id="min-bedrooms" type="number" min="0" step="1" inputmode="numeric" aria-label="Minimum bedrooms">
+              <span>–</span>
+              <input id="max-bedrooms" type="number" min="0" step="1" inputmode="numeric" aria-label="Maximum bedrooms">
+            </div>
+          </fieldset>
+          <fieldset>
+            <legend>Bathrooms</legend>
+            <div class="pair">
+              <input id="min-bathrooms" type="number" min="0" step="0.5" inputmode="decimal" aria-label="Minimum bathrooms">
+              <span>–</span>
+              <input id="max-bathrooms" type="number" min="0" step="0.5" inputmode="decimal" aria-label="Maximum bathrooms">
+            </div>
+          </fieldset>
+          <label class="field">Search
+            <input id="search" type="search" placeholder="garage, Edgewater…"
+                   title="Looks in the title, place, description and notes">
+          </label>
+          <label class="field">Rating
+            <select id="min-rating">
+              <option value="">any</option>
+              <option value="1">★ 1 or more</option>
+              <option value="2">★ 2 or more</option>
+              <option value="3">★ 3 or more</option>
+              <option value="4">★ 4 or more</option>
+              <option value="5">★ 5</option>
+            </select>
+          </label>
+        </div>
+        <fieldset>
+          <legend>Show</legend>
+          <div class="segments" id="marked">
+            <label title="Everything you have not dismissed">
+              <input type="radio" name="marked" id="marked-active" value="active" checked>
+              <span>Open <small id="marked-count-active"></small></span>
+            </label>
+            <label title="Only the listings on your shortlist">
+              <input type="radio" name="marked" id="marked-included" value="included">
+              <span>Shortlist <small id="marked-count-included"></small></span>
+            </label>
+            <label title="Only the listings you have not decided on">
+              <input type="radio" name="marked" id="marked-unmarked" value="unmarked">
+              <span>Undecided <small id="marked-count-unmarked"></small></span>
+            </label>
+            <label title="Only the listings you dismissed">
+              <input type="radio" name="marked" id="marked-excluded" value="excluded">
+              <span>Dismissed <small id="marked-count-excluded"></small></span>
+            </label>
+          </div>
+        </fieldset>
+        <fieldset id="types-field" hidden>
+          <legend>Type</legend>
+          <div id="types" class="toggles"></div>
+        </fieldset>
+        <fieldset id="sources-field" hidden>
+          <legend>Source</legend>
+          <div id="sources" class="toggles"></div>
+        </fieldset>
+        <fieldset>
+          <legend>Only</legend>
+          <div class="toggles">
+            <label class="toggle" title="Only listings in the saved list of find_housing.py"><input id="saved-only" type="checkbox"><span>Saved</span></label>
+            <label class="toggle" title="Only listings whose address was found exactly"><input id="exact-only" type="checkbox"><span>Exact position</span></label>
+            <label class="toggle" title="A listing that lacks a value a filter looks at is hidden; this keeps it"><input id="keep-unknown" type="checkbox"><span>Keep unknowns</span></label>
+          </div>
+        </fieldset>
+      </form>
+    </section>
+
+    <section class="section" id="section-legend">
+      <h2><button class="fold" id="fold-legend" type="button" aria-expanded="true">Legend</button></h2>
+      <div class="body">
+        <ul id="legend" aria-label="Rent colours; press one to hide or show it"></ul>
+        <ul id="keys" aria-label="Pin styles"></ul>
+      </div>
+    </section>
+
+    <section class="section" id="section-listings">
+      <h2><button class="fold" id="fold-listings" type="button" aria-expanded="true">Listings <span class="badge" id="listings-badge"></span></button></h2>
+      <div class="body">
+        <label class="field sorting">Sort
+          <select id="sort">
+            <option value="rent-up">rent, lowest first</option>
+            <option value="rent-down">rent, highest first</option>
+            <option value="sqft-down">size, largest first</option>
+            <option value="ppsf-up">rent per sqft, lowest first</option>
+            <option value="bedrooms-down">bedrooms, most first</option>
+            <option value="rating-down">rating, best first</option>
+            <option value="title-up">title, A to Z</option>
+          </select>
+        </label>
+        <div id="list">
+          <ul id="rows"></ul>
+          <button id="more" type="button" hidden>Show more</button>
+          <div id="slack"></div>
+        </div>
+      </div>
+    </section>
+  </div>
+  <div id="resizer" role="separator" aria-orientation="vertical" aria-label="Menu width" tabindex="0"
+       title="Drag to resize the menu; double-click to reset"></div>
+</aside>
+<div id="stage">
+  <div id="map"></div>
+  <div id="hotbar" class="overlay" role="toolbar" aria-label="Map tools">
+    <button id="tool-hand" type="button" aria-pressed="true" title="Move the map (H)">
+      <svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-move"/></svg><span>Move</span>
+    </button>
+    <button id="tool-select" type="button" aria-pressed="false" title="Select pins: click one or drag a box; hold Shift to add to the selection (S)">
+      <svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-select"/></svg><span>Select</span>
+    </button>
+    <button id="tool-draw" type="button" aria-pressed="false" title="Draw an area; only listings inside it stay (D)">
+      <svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-draw"/></svg><span>Area</span>
+    </button>
+    <span class="sep"></span>
+    <button id="fit" class="icon" type="button" title="Fit the map to the listings shown (F)" aria-label="Fit the map to the listings shown">
+      <svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-fit"/></svg>
+    </button>
+  </div>
+  <div id="filebar" class="overlay" role="toolbar" aria-label="Files">
+    <button id="import" class="icon" type="button">
+      <svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-import"/></svg>
+    </button>
+    <button id="export-json" class="icon" type="button">
+      <svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-json"/></svg>
+    </button>
+    <button id="export-csv" class="icon" type="button">
+      <svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-csv"/></svg>
+    </button>
+    <button id="save" class="icon" type="button">
+      <svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-save"/></svg>
+    </button>
+    <input id="import-file" type="file" accept=".json,application/json" hidden>
+    <span class="sep"></span>
+    <button id="settings" class="icon" type="button" title="Settings" aria-label="Settings" aria-expanded="false" aria-controls="settings-panel">
+      <svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-settings"/></svg>
+    </button>
+  </div>
+  <div id="settings-panel" class="overlay" role="group" aria-label="Settings" hidden>
+    <fieldset>
+      <legend>Clicking a pin</legend>
+      <label><input id="set-focus" type="checkbox">Shows its listing in the menu</label>
+      <label><input id="set-popup" type="checkbox">Opens a popup on the map</label>
+    </fieldset>
+    <fieldset>
+      <legend>Highlights</legend>
+      <label><input id="set-link" type="checkbox">Pin and listing together on hover</label>
+      <label><input id="set-fade" type="checkbox">Fade the rest while pins are selected</label>
+    </fieldset>
+    <fieldset>
+      <legend>Menu</legend>
+      <label><input id="set-snap" type="checkbox">Snap scrolling to the cards</label>
+    </fieldset>
+    <p id="built" class="muted"></p>
+  </div>
+  <p id="toast" class="overlay" role="status" hidden></p>
+  <div id="context" class="overlay" role="toolbar" aria-label="Selection and drawn area" hidden>
+    <div id="context-picked" class="group">
+      <span id="picked-count" class="label"></span>
+      <button id="select-shown" type="button" title="Select every listing shown">
+        <svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-all"/></svg><span>All shown</span>
+      </button>
+      <button id="picked-include" type="button" title="Put the selected listings on the shortlist">
+        <svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-heart"/></svg><span>Shortlist</span>
+      </button>
+      <button id="picked-exclude" type="button" title="Dismiss the selected listings">
+        <svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-ban"/></svg><span>Dismiss</span>
+      </button>
+      <button id="picked-unmark" type="button" title="Make the selected listings undecided again">
+        <svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-undo"/></svg><span>Undecided</span>
+      </button>
+      <button id="picked-clear" class="icon" type="button" title="Clear the selection" aria-label="Clear the selection">
+        <svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-x"/></svg>
+      </button>
+    </div>
+    <span id="context-sep" class="sep"></span>
+    <div id="context-area" class="group">
+      <span id="area-label" class="label"></span>
+      <button id="clear-area" class="text" type="button">Remove area</button>
+    </div>
+  </div>
+</div>
+<script id="data" type="application/json">__DATA__</script>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+        integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin="anonymous"
+        nonce="__NONCE__"></script>
+<script nonce="__NONCE__">
+(() => {
+  'use strict';
+
+  const data = JSON.parse(document.getElementById('data').textContent);
+  const listings = data.listings;
+  const element = (id) => document.getElementById(id);
+  const count = (amount) => amount.toLocaleString('en-US');
+  const money = (amount) => `$${count(Math.round(amount))}`;
+  const LIST_STEP = 60;
+  const LOCAL_REVIEWS = 'find-housing-reviews';
+  const LOCAL_WIDTH = 'find-housing-menu-width';
+  const SELECTED = '#d6249f';
+  const SVG = 'http://www.w3.org/2000/svg';
+  const outline = {color: '#3d6fd6', weight: 2, fillColor: '#3d6fd6', fillOpacity: 0.12, interactive: false};
+  const LOCAL_SETTINGS = 'find-housing-settings';
+  /* `hot` is the pin under the pointer (or of the listing under it), `current` the pin last clicked. */
+  const state = {tool: 'hand', selected: new Set(), area: null, hiddenBands: new Set(), shown: [], openPin: null,
+    hot: null, current: null, listLimit: LIST_STEP};
+  const rowOf = new Map();  // listing index -> its row in the listings card
+  const CARDS = ['summary', 'filters', 'legend', 'listings'];
+  const card = (id) => document.getElementById(`section-${id}`);
+  /* What the settings panel of the map switches; kept in the browser. */
+  const settings = {focus: true, popup: true, link: true, fade: true, snap: true};
+  try {
+    const stored = JSON.parse(localStorage.getItem(LOCAL_SETTINGS)) || {};
+    for (const key of Object.keys(settings)) {
+      if (typeof stored[key] === 'boolean') {
+        settings[key] = stored[key];
+      }
+    }
+  } catch (error) {
+    // no stored settings: the defaults stay
+  }
+
+  function make(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) {
+      node.className = className;
+    }
+    if (text !== undefined) {
+      node.textContent = text;
+    }
+    return node;
+  }
+
+  function glyph(name) {
+    const drawing = document.createElementNS(SVG, 'svg');
+    drawing.setAttribute('class', 'glyph');
+    drawing.setAttribute('viewBox', '0 0 24 24');
+    drawing.setAttribute('aria-hidden', 'true');
+    const use = document.createElementNS(SVG, 'use');
+    use.setAttribute('href', `#i-${name}`);
+    drawing.append(use);
+    return drawing;
+  }
+
+  function button(label, className, title, act) {
+    const node = make('button', className, label);
+    node.type = 'button';
+    if (title) {
+      node.title = title;
+      node.setAttribute('aria-label', title);
+    }
+    node.addEventListener('click', act);
+    return node;
+  }
+
+  function name(node, title) {
+    node.title = title;
+    node.setAttribute('aria-label', title);
+  }
+
+  function complain(text) {
+    element('problem').textContent = text;
+    element('problem').hidden = false;
+  }
+
+  let fading = 0;
+
+  function tell(text) {
+    element('toast').textContent = text;
+    element('toast').hidden = false;
+    clearTimeout(fading);
+    fading = setTimeout(() => {
+      element('toast').hidden = true;
+    }, 5000);
+  }
+
+  // ---- listings: derived values and reviews --------------------------------------------------------------------
+
+  function localReviews() {
+    try {
+      return JSON.parse(localStorage.getItem(LOCAL_REVIEWS)) || {};
+    } catch (error) {
+      return {};  // storage is unavailable or holds something else: reviews then last for this visit only
+    }
+  }
+
+  const newer = (review, than) => !than || String(review.updated || '') > String(than.updated || '');
+  const remembered = data.live ? {} : localReviews();
+  listings.forEach((listing, index) => {
+    listing.index = index;
+    listing.pin = null;
+    listing.ppsf = listing.rent !== null && listing.sqft ? listing.rent / listing.sqft : null;
+    const local = remembered[listing.key];
+    if (local && newer(local, listing.review)) {
+      listing.review = local;
+    }
+    listing.words = [
+      listing.title, listing.location, listing.property_type, listing.source, listing.area, ...listing.flags,
+      listing.body,
+    ].filter(Boolean).join(' ').toLowerCase();
+  });
+
+  /* A listing is undecided, on the shortlist (stored as "included") or dismissed (stored as "excluded"). */
+  const review = (listing) => listing.review || {status: null, rating: null, notes: ''};
+  const STATUS_NAMES = {included: 'shortlisted', excluded: 'dismissed'};
+
+  async function post(path, body) {
+    const response = await fetch(path, {
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body),
+    });
+    const reply = await response.json();
+    if (!response.ok) {
+      throw new Error(reply.error || `request failed (${response.status})`);
+    }
+    return reply;
+  }
+
+  let sending = Promise.resolve();
+
+  function keep(listing) {
+    if (data.live) {
+      const body = {key: listing.key, ...review(listing)};
+      sending = sending.then(() => post('review', body)).catch((error) => {
+        complain(`A mark, rating or note was not stored (${error.message}). Is find_housing.py still running?`);
+      });
+      return;
+    }
+    try {
+      const stored = localReviews();
+      if (listing.review) {
+        stored[listing.key] = listing.review;
+      } else {
+        delete stored[listing.key];
+      }
+      localStorage.setItem(LOCAL_REVIEWS, JSON.stringify(stored));
+    } catch (error) {
+      complain('Marks, ratings and notes cannot be stored in this browser; export them before closing the page.');
+    }
+  }
+
+  function setReview(listing, change) {
+    const next = {...review(listing), ...change, updated: new Date().toISOString()};
+    next.notes = (next.notes || '').trim();
+    listing.review = next.status || next.rating || next.notes ? next : null;
+    keep(listing);
+  }
+
+  // ---- colours and legend --------------------------------------------------------------------------------------
+
+  const bandOf = (rent) => {
+    if (rent === null) {
+      return -1;
+    }
+    const index = data.bands.findIndex((band) => rent <= band.max);
+    return index < 0 ? data.bands.length : index;
+  };
+  const bandColor = (index) => (index < 0 ? null : (data.bands[index] || {color: data.aboveColor}).color);
+
+  function swatch(color, classes) {
+    const dot = make('span', `dot ${classes || ''}`.trim());
+    if (color) {
+      dot.style.setProperty('--pin', color);
+    }
+    return dot;
+  }
+
+  const last = data.bands[data.bands.length - 1];
+  const legendRows = [
+    ...data.bands.map((band, index) => ({band: index, label: `up to ${money(band.max)}`})),
+    {band: data.bands.length, label: last ? `above ${money(last.max)}` : 'rent given'},
+    {band: -1, label: 'no rent given'},
+  ].filter((row) => row.band >= 0 || listings.some((item) => item.rent === null));
+
+  function showLegend(pool) {
+    const most = Math.max(1, ...legendRows.map((row) => pool.filter((item) => bandOf(item.rent) === row.band).length));
+    element('legend').replaceChildren(...legendRows.map((row) => {
+      const total = pool.filter((item) => bandOf(item.rent) === row.band).length;
+      const toggle = button('', '', '', () => {
+        if (!state.hiddenBands.delete(row.band)) {
+          state.hiddenBands.add(row.band);
+        }
+        refresh();
+      });
+      toggle.dataset.focus = `legend:${row.band}`;
+      toggle.setAttribute('aria-pressed', String(!state.hiddenBands.has(row.band)));
+      const bar = make('span', 'bar');
+      bar.style.width = `${Math.round(100 * total / most)}%`;
+      const color = bandColor(row.band);
+      if (color) {
+        bar.style.setProperty('--pin', color);
+      }
+      toggle.append(swatch(color, 'small'), make('span', '', row.label), make('span', '', count(total)), bar);
+      const item = make('li');
+      item.append(toggle);
+      return item;
+    }));
+  }
+
+  for (const [classes, label] of [
+    ['small approx', 'approximate position'], ['small inc', 'on the shortlist'], ['small sel', 'selected'],
+  ]) {
+    const item = make('li');
+    item.append(swatch(null, classes), label);
+    element('keys').append(item);
+  }
+
+  // ---- filters -------------------------------------------------------------------------------------------------
+
+  const ranges = [
+    {id: 'rent', name: 'Rent', value: (item) => item.rent, show: money},
+    {id: 'sqft', name: 'Size', value: (item) => item.sqft, show: (size) => `${count(size)} sqft`},
+    {id: 'bedrooms', name: 'Bedrooms', value: (item) => item.bedrooms, show: String},
+    {id: 'bathrooms', name: 'Bathrooms', value: (item) => item.bathrooms, show: String},
+  ];
+  for (const range of ranges) {
+    range.low = element(`min-${range.id}`);
+    range.high = element(`max-${range.id}`);
+    const known = listings.map(range.value).filter((value) => value !== null);
+    if (known.length) {
+      range.low.placeholder = count(Math.min(...known));
+      range.high.placeholder = count(Math.max(...known));
+    }
+  }
+
+  function checks(holder, values, label) {
+    element(`${holder}-field`).hidden = values.length < 2;
+    for (const value of values) {
+      const box = make('input');
+      box.type = 'checkbox';
+      box.id = `${holder}-${value}`;
+      box.value = value;
+      const wrap = make('label', 'toggle');
+      wrap.append(box, make('span', '', label(value)));
+      element(holder).append(wrap);
+    }
+  }
+
+  const distinct = (pick) => [...new Set(listings.map(pick).filter(Boolean))].sort();
+  const plain = (text) => text.replace(/_/g, ' ');
+  checks('types', distinct((item) => item.property_type), plain);
+  checks('sources', distinct((item) => item.source), plain);
+  const ticked = (holder) => [...element(holder).querySelectorAll('input:checked')].map((box) => box.value);
+  const amount = (input) => (input.value.trim() === '' || Number.isNaN(Number(input.value)) ? null : Number(input.value));
+  const VIEWS = {
+    active: {label: null, passes: (status) => status !== 'excluded'},
+    included: {label: 'Shortlist only', passes: (status) => status === 'included'},
+    unmarked: {label: 'Undecided only', passes: (status) => !status},
+    excluded: {label: 'Dismissed only', passes: (status) => status === 'excluded'},
+  };
+
+  function inside(area, lat, lon) {
+    let within = false;
+    for (let index = 0, before = area.length - 1; index < area.length; before = index, index += 1) {
+      const [latA, lonA] = area[index];
+      const [latB, lonB] = area[before];
+      if ((latA > lat) !== (latB > lat) && lon < (lonB - lonA) * (lat - latA) / (latB - latA) + lonA) {
+        within = !within;
+      }
+    }
+    return within;
+  }
+
+  /* Every filter in use, as {label, test, clear}. A listing that lacks the value a filter looks at passes only
+     when `lenient`; a filter without a label gets no chip (the default view, which leaves out the dismissed). */
+  function filtersInUse(lenient) {
+    const tests = [];
+    for (const range of ranges) {
+      const low = amount(range.low);
+      const high = amount(range.high);
+      if (low === null && high === null) {
+        continue;
+      }
+      const span = low !== null && high !== null ? `${range.show(low)} – ${range.show(high)}`
+        : low !== null ? `at least ${range.show(low)}` : `up to ${range.show(high)}`;
+      tests.push({
+        label: `${range.name} ${span}`,
+        test: (item) => {
+          const value = range.value(item);
+          return value === null ? lenient : (low === null || value >= low) && (high === null || value <= high);
+        },
+        clear: () => {
+          range.low.value = '';
+          range.high.value = '';
+        },
+      });
+    }
+    const words = element('search').value.toLowerCase().split(/\s+/).filter(Boolean);
+    if (words.length) {
+      tests.push({
+        label: `Text "${words.join(' ')}"`,
+        test: (item) => words.every((word) => item.words.includes(word) || review(item).notes.toLowerCase().includes(word)),
+        clear: () => {
+          element('search').value = '';
+        },
+      });
+    }
+    for (const [holder, title, pick] of [
+      ['types', 'Type', (item) => item.property_type], ['sources', 'Source', (item) => item.source],
+    ]) {
+      const wanted = ticked(holder);
+      if (wanted.length) {
+        tests.push({
+          label: `${title} ${wanted.map(plain).join(', ')}`,
+          test: (item) => (pick(item) ? wanted.includes(pick(item)) : lenient),
+          clear: () => element(holder).querySelectorAll('input').forEach((box) => {
+            box.checked = false;
+          }),
+        });
+      }
+    }
+    const view = VIEWS[document.querySelector('input[name="marked"]:checked').value];
+    tests.push({
+      label: view.label,
+      test: (item) => view.passes(review(item).status),
+      clear: () => {
+        element('marked-active').checked = true;
+      },
+    });
+    const rating = amount(element('min-rating'));
+    if (rating !== null) {
+      tests.push({
+        label: `Rated ${rating} or more`,
+        test: (item) => (review(item).rating || 0) >= rating,
+        clear: () => {
+          element('min-rating').value = '';
+        },
+      });
+    }
+    for (const [id, label, test] of [
+      ['saved-only', 'Saved only', (item) => Boolean(item.saved_at)],
+      ['exact-only', 'Exact position only', (item) => Boolean(item.pin) && !item.pin.approximate],
+    ]) {
+      if (element(id).checked) {
+        tests.push({label, test, clear: () => {
+          element(id).checked = false;
+        }});
+      }
+    }
+    if (state.area) {
+      tests.push({
+        label: 'Inside the drawn area',
+        test: (item) => (item.pin ? inside(state.area, item.pin.lat, item.pin.lon) : lenient),
+        clear: () => setArea(null),
+      });
+    }
+    return tests;
+  }
+
+  function clearFilters() {
+    element('filters').reset();
+    state.hiddenBands.clear();
+    setArea(null);
+    state.listLimit = LIST_STEP;
+    refresh();
+  }
+
+  // ---- listing cards (side list and pin popups) ----------------------------------------------------------------
+
+  function facts(listing) {
+    const bedrooms = listing.bedrooms === 0 ? 'studio' : `${listing.bedrooms} bd`;
+    return [
+      listing.rent === null ? 'rent not given' : money(listing.rent),
+      listing.bedrooms === null ? null : bedrooms,
+      listing.bathrooms === null ? null : `${listing.bathrooms} ba`,
+      listing.sqft === null ? null : `${count(listing.sqft)} sqft`,
+      listing.ppsf === null ? null : `$${listing.ppsf.toFixed(2)}/sqft`,
+      listing.property_type ? plain(listing.property_type) : null,
+    ].filter(Boolean).join(' · ');
+  }
+
+  const MARKS = [
+    ['included', 'yes', 'heart', 'Shortlist', 'Shortlisted', 'Keep this listing as a candidate'],
+    ['excluded', 'no', 'ban', 'Dismiss', 'Dismissed', 'Dismiss this listing: it leaves the map and the list'],
+  ];
+
+  function describe(listing, place) {
+    const unit = make('article', 'unit');
+    const mine = review(listing);
+    unit.classList.toggle('excluded', mine.status === 'excluded');
+    const focus = (part) => `${place}:${listing.index}:${part}`;
+    const top = make('div', 'top');
+    if (place === 'list') {
+      const pick = make('input');
+      pick.type = 'checkbox';
+      pick.checked = state.selected.has(listing.index);
+      pick.dataset.focus = focus('pick');
+      pick.setAttribute('aria-label', 'Select this listing');
+      pick.addEventListener('change', () => {
+        select([listing], pick.checked);
+      });
+      top.append(pick, swatch(bandColor(bandOf(listing.rent)), listing.pin && listing.pin.approximate ? 'small approx' : 'small'));
+    }
+    const title = make('h2');
+    const heading = listing.title || 'Untitled listing';
+    if (/^https?:\/\//i.test(listing.url || '')) {
+      const link = make('a', '', heading);
+      link.href = listing.url;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      title.append(link);
+    } else {
+      title.textContent = heading;
+    }
+    top.append(title);
+    unit.append(top, make('p', 'facts', facts(listing)));
+    const where = [
+      listing.location, listing.source, listing.saved_at ? 'saved' : null, listing.watch,
+      listing.pin ? null : 'not on the map',
+    ];
+    unit.append(make('p', 'where', where.filter(Boolean).join(' · ')));
+    if (listing.area || listing.flags.length) {
+      const chips = make('ul', 'chips');
+      if (listing.area) {
+        chips.append(make('li', 'chip area', listing.area));
+      }
+      listing.flags.forEach((flag) => chips.append(make('li', 'chip', flag)));
+      unit.append(chips);
+    }
+
+    const tools = make('div', 'tools');
+    for (const [status, className, picture, label, done, title] of MARKS) {
+      const on = mine.status === status;
+      const mark = button('', className, on ? `${done}; press to make it undecided again` : title, () => {
+        setReview(listing, {status: on ? null : status});
+        refresh();
+      });
+      mark.append(glyph(picture), make('span', '', on ? done : label));
+      mark.dataset.focus = focus(status);
+      mark.setAttribute('aria-pressed', String(on));
+      tools.append(mark);
+    }
+    const stars = make('span', 'stars');
+    for (let value = 1; value <= 5; value += 1) {
+      const star = button('★', '', `Rate ${value} of 5`, () => {
+        setReview(listing, {rating: mine.rating === value ? null : value});
+        refresh();
+      });
+      star.dataset.focus = focus(`star${value}`);
+      star.setAttribute('aria-pressed', String((mine.rating || 0) >= value));
+      stars.append(star);
+    }
+    tools.append(stars);
+    const note = make('textarea');
+    note.value = mine.notes;
+    note.hidden = !mine.notes;
+    note.maxLength = 2000;
+    note.placeholder = 'Notes';
+    note.setAttribute('aria-label', 'Notes');
+    note.dataset.focus = focus('note');
+    note.addEventListener('change', () => setReview(listing, {notes: note.value}));
+    const noting = button('', 'icon', 'Notes', () => {
+      note.hidden = !note.hidden && !note.value;
+      if (!note.hidden) {
+        note.focus();
+      }
+    });
+    noting.append(glyph('note'));
+    noting.dataset.focus = focus('noting');
+    tools.append(noting);
+    if (place === 'list' && listing.pin && map) {
+      const locate = button('', 'icon', 'Show on the map', () => {
+        map.setView([listing.pin.lat, listing.pin.lon], Math.max(map.getZoom(), 15), {animate: false});
+        openPin(listing.pin);
+        point(listing.pin);
+      });
+      locate.append(glyph('pin'));
+      locate.dataset.focus = focus('locate');
+      tools.append(locate);
+    }
+    unit.append(tools, note);
+    return unit;
+  }
+
+  const sorters = {
+    rent: (item) => item.rent,
+    sqft: (item) => item.sqft,
+    ppsf: (item) => item.ppsf,
+    bedrooms: (item) => item.bedrooms,
+    rating: (item) => review(item).rating,
+    title: (item) => (item.title || '').toLowerCase() || null,
+  };
+
+  function sorted(items) {
+    const [field, direction] = element('sort').value.split('-');
+    const pick = sorters[field];
+    const sign = direction === 'up' ? 1 : -1;
+    return [...items].sort((first, second) => {
+      const a = pick(first);
+      const b = pick(second);
+      if (a === null || b === null) {
+        return (a === null) - (b === null) || first.index - second.index;  // unknown values go last
+      }
+      return (a < b ? -1 : a > b ? 1 : 0) * sign || first.index - second.index;
+    });
+  }
+
+  function showList() {
+    const ordered = sorted(state.shown);
+    rowOf.clear();
+    element('rows').replaceChildren(...ordered.slice(0, state.listLimit).map((listing) => {
+      const row = make('li');
+      const pin = listing.pin;
+      row.classList.toggle('selected', state.selected.has(listing.index));
+      row.classList.toggle('hot', Boolean(pin) && pin === state.hot);
+      row.classList.toggle('current', Boolean(pin) && pin === state.current);
+      if (pin) {
+        row.addEventListener('pointerenter', () => heat(pin));
+        row.addEventListener('pointerleave', () => cool(pin));
+      }
+      row.append(describe(listing, 'list'));
+      rowOf.set(listing.index, row);
+      return row;
+    }));
+    element('more').hidden = ordered.length <= state.listLimit;
+    element('more').textContent = `Show ${Math.min(LIST_STEP, ordered.length - state.listLimit)} more`;
+    element('listings-badge').textContent = count(ordered.length);
+  }
+
+  // ---- summary card and filter chips ---------------------------------------------------------------------------
+
+  function median(values) {
+    const ordered = [...values].sort((a, b) => a - b);
+    const middle = ordered.length >> 1;
+    return ordered.length % 2 ? ordered[middle] : (ordered[middle - 1] + ordered[middle]) / 2;
+  }
+
+  function spread(values, show) {
+    if (!values.length) {
+      return null;
+    }
+    const low = Math.min(...values);
+    const high = Math.max(...values);
+    return low === high ? show(low) : `${show(low)} – ${show(high)}`;
+  }
+
+  function tally(items, pick, title) {
+    const totals = new Map();
+    for (const item of items) {
+      const key = pick(item);
+      totals.set(key, (totals.get(key) || 0) + 1);
+    }
+    return [...totals].sort(([a], [b]) => (a === null) - (b === null) || (a < b ? -1 : 1))
+      .map(([key, total]) => `${title(key)} ${count(total)}`).join(' · ');
+  }
+
+  function tile(label, value, detail) {
+    const box = make('div', 'tile');
+    box.append(make('span', '', label), make('b', '', value), make('small', '', detail));
+    return box;
+  }
+
+  function showSummary() {
+    const shown = state.shown;
+    const known = (pick) => shown.map(pick).filter((value) => value !== null);
+    element('count').textContent = `${count(shown.length)} of ${count(listings.length)}`;
+    const rents = known((item) => item.rent);
+    const sizes = known((item) => item.sqft);
+    const perFoot = known((item) => item.ppsf);
+    const sqft = (size) => `${count(Math.round(size))} sqft`;
+    element('tiles').replaceChildren(
+      tile('Median rent', rents.length ? money(median(rents)) : '–', spread(rents, money) || 'no rent given'),
+      tile('Median size', sizes.length ? count(Math.round(median(sizes))) : '–', spread(sizes, sqft) || 'no size given'),
+      tile('Per sqft', perFoot.length ? `$${median(perFoot).toFixed(2)}` : '–',
+        spread(perFoot, (value) => `$${value.toFixed(2)}`) || 'not known'),
+    );
+    const marks = [
+      ['on the shortlist', shown.filter((item) => review(item).status === 'included').length],
+      ['dismissed', listings.filter((item) => review(item).status === 'excluded').length],
+      ['rated', shown.filter((item) => review(item).rating).length],
+      ['with notes', shown.filter((item) => review(item).notes).length],
+      ['saved', shown.filter((item) => item.saved_at).length],
+    ].filter(([, found]) => found).map(([title, found]) => `${count(found)} ${title}`).join(' · ');
+    const placed = shown.filter((item) => item.pin);
+    const rough = placed.filter((item) => item.pin.approximate).length;
+    const position = [
+      `${count(placed.length - rough)} exact`,
+      rough ? `${count(rough)} approximate` : null,
+      placed.length < shown.length ? `${count(shown.length - placed.length)} not on the map` : null,
+    ].filter(Boolean).join(' · ');
+    const rows = [
+      ['Bedrooms', shown.length ? tally(shown, (item) => item.bedrooms,
+        (beds) => (beds === null ? 'unknown' : beds === 0 ? 'studio' : `${beds} bd`)) : null],
+      ['Types', distinct((item) => item.property_type).length > 1 && shown.length
+        ? tally(shown, (item) => item.property_type || null, (type) => (type === null ? 'unknown' : plain(type))) : null],
+      ['Sources', distinct((item) => item.source).length > 1 && shown.length
+        ? tally(shown, (item) => item.source, plain) : null],
+      ['Marks', marks || null],
+      ['Position', shown.length ? position : null],
+    ].filter(([, value]) => value);
+    element('stats').replaceChildren(...rows.flatMap(([title, value]) => [make('dt', '', title), make('dd', '', value)]));
+    for (const [value, view] of Object.entries(VIEWS)) {
+      element(`marked-count-${value}`).textContent = count(listings.filter((item) => view.passes(review(item).status)).length);
+    }
+  }
+
+  function showChips(tests, missing) {
+    const entry = (chip) => {
+      const item = make('li');
+      item.append(chip);
+      return item;
+    };
+    const chips = tests.filter((filter) => filter.label).map((filter) => {
+      const hidden = listings.filter((item) => !filter.test(item)).length;
+      return entry(button(`${filter.label} · −${count(hidden)} ✕`, 'chip', `Remove the filter: ${filter.label}`, () => {
+        filter.clear();
+        refresh();
+      }));
+    });
+    if (state.hiddenBands.size) {
+      chips.push(entry(button(`${state.hiddenBands.size} rent colour(s) hidden ✕`, 'chip', 'Show every rent colour', () => {
+        state.hiddenBands.clear();
+        refresh();
+      })));
+    }
+    const used = chips.length;
+    if (missing) {
+      chips.push(entry(button(`${count(missing)} lack a filtered value · show`, 'chip',
+        'Keep listings that lack the filtered value', () => {
+          element('keep-unknown').checked = true;
+          refresh();
+        })));
+    }
+    if (used) {
+      const clear = button('Clear all', 'chip clear', 'Remove every filter', clearFilters);
+      clear.id = 'clear-filters';
+      chips.push(entry(clear));
+    }
+    element('active').replaceChildren(...chips);
+    element('active').hidden = !chips.length;
+    element('filters-badge').textContent = used ? `${used} in use` : '';
+  }
+
+  // ---- map -----------------------------------------------------------------------------------------------------
+
+  element('heading').textContent = data.city ? `Rentals in ${data.city}` : 'Rental map';
+  document.title = element('heading').textContent;
+  element('built').textContent = `Built ${data.created.slice(0, 10)}. `
+    + (data.live ? 'Marks, ratings and notes are stored on this computer.'
+      : 'Marks, ratings and notes stay in this browser; export to keep them.');
+  element('filters').addEventListener('submit', (event) => event.preventDefault());
+
+  if (!window.L) {
+    complain('The map could not be loaded (no network?). The listings are still listed, filtered and exported here.');
+    element('hotbar').hidden = true;
+  }
+
+  const map = window.L
+    ? L.map('map', {zoomControl: false, zoomSnap: 0.5, fadeAnimation: false}).setView([39.5, -98.35], 4) : null;
+  const layer = map ? L.layerGroup().addTo(map) : null;
+  const pins = map ? data.pins : [];
+  const bubble = map ? L.popup({maxWidth: 320, maxHeight: 360, offset: [0, -8]}) : null;
+  let areaShape = null;
+
+  if (map && !/^https?:$/.test(location.protocol)) {
+    // The tile server refuses requests without a Referer, and a page opened from a file never sends one.
+    complain('No street map: the map server only answers pages served over HTTP. Run find_housing.py with '
+      + '--format map and without --output to view the map, or in the folder of this file run '
+      + '"python3 -m http.server --bind 127.0.0.1 8000" and open http://127.0.0.1:8000/ followed by the file name.');
+  } else if (map) {
+    const tiles = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      maxZoom: 19,
+      attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
+    }).addTo(map);
+    tiles.once('tileerror', () => complain('Some map tiles are not loading. Check the network connection.'));
+  }
+
+  function popup(pin) {
+    const box = make('div');
+    const note = pin.approximate
+      ? `Approximate position for ${pin.place}. The exact address was not found on the map.`
+      : pin.place;
+    box.append(make('p', 'place', note), ...pin.shown.map((listing) => describe(listing, 'popup')));
+    if (pin.shown.length < pin.members.length) {
+      box.append(make('p', 'place', `${pin.members.length - pin.shown.length} more here are hidden by the filters.`));
+    }
+    return box;
+  }
+
+  function openPin(pin) {
+    bubble.setLatLng([pin.lat, pin.lon]).setContent(popup(pin)).openOn(map);
+    state.openPin = pin;
+  }
+
+  function cheapest(pin) {
+    const rents = pin.shown.map((listing) => listing.rent).filter((rent) => rent !== null);
+    return rents.length ? Math.min(...rents) : null;
+  }
+
+  function icon(pin) {
+    const statuses = pin.shown.map((listing) => review(listing).status);
+    const classes = [
+      pin.approximate ? 'approx' : '',
+      statuses.every((status) => status === 'included') ? 'inc' : '',
+      statuses.every((status) => status === 'excluded') ? 'exc' : '',
+      pin.shown.some((listing) => state.selected.has(listing.index)) ? 'sel' : '',
+      pin === state.hot ? 'hot' : '',
+      pin === state.current ? 'cur' : '',
+    ].join(' ');
+    const dot = swatch(bandColor(bandOf(cheapest(pin))), classes);
+    dot.textContent = pin.shown.length > 1 ? String(pin.shown.length) : '';
+    return L.divIcon({className: 'pin', html: dot, iconSize: [26, 26], iconAnchor: [13, 13]});
+  }
+
+  function label(pin) {
+    const rent = cheapest(pin);
+    const total = pin.shown.length === 1 ? pin.shown[0].title || '1 listing' : `${pin.shown.length} listings`;
+    return [total, rent === null ? null : `from ${money(rent)}`, pin.approximate ? 'approximate' : null]
+      .filter(Boolean).join(', ');
+  }
+
+  /* Brings the highlight of one pin and of its rows in line with `state`, without drawing anything again. */
+  function tint(pin) {
+    if (!pin) {
+      return;
+    }
+    const hot = pin === state.hot;
+    const current = pin === state.current;
+    const node = pin.marker.getElement();
+    if (node && node.firstElementChild) {
+      node.firstElementChild.classList.toggle('hot', hot);
+      node.firstElementChild.classList.toggle('cur', current);
+    }
+    pin.marker.setZIndexOffset(hot || current ? 1000 : 0);
+    for (const listing of pin.shown) {
+      const row = rowOf.get(listing.index);
+      if (row) {
+        row.classList.toggle('hot', hot);
+        row.classList.toggle('current', current);
+      }
+    }
+  }
+
+  function heat(pin) {
+    const next = settings.link ? pin : null;
+    const before = state.hot;
+    if (next !== before) {
+      state.hot = next;
+      tint(before);
+      tint(next);
+    }
+  }
+
+  /* The pointer left the pin or a row of it. A browser reports entering the next one first, so only the pin that
+     is still the hot one cools down. */
+  function cool(pin) {
+    if (state.hot === pin) {
+      heat(null);
+    }
+  }
+
+  function point(pin) {
+    const before = state.current;
+    state.current = pin;
+    tint(before);
+    tint(pin);
+    if (!pin) {
+      element('slack').style.height = '';
+    }
+  }
+
+  /* Folds the other cards and puts the first listing of the pin at the top of the listings card. */
+  function showInList(pin) {
+    const ordered = sorted(state.shown);
+    const at = ordered.findIndex((listing) => listing.pin === pin);
+    if (at < 0) {
+      return;
+    }
+    if (at >= state.listLimit) {
+      state.listLimit = (Math.floor(at / LIST_STEP) + 1) * LIST_STEP;
+      showList();
+    }
+    for (const id of CARDS) {
+      fold(id, id === 'listings');
+    }
+    const list = element('list');
+    const slack = element('slack');
+    slack.style.height = '';
+    const frame = element('scroller');
+    frame.scrollTop += card('listings').getBoundingClientRect().top - frame.getBoundingClientRect().top - 10;
+    const offset = rowOf.get(ordered[at].index).getBoundingClientRect().top - list.getBoundingClientRect().top + list.scrollTop;
+    // room below the last rows, so that they reach the top too
+    slack.style.height = `${Math.max(0, Math.ceil(offset + list.clientHeight - list.scrollHeight))}px`;
+    list.scrollTop = offset;
+  }
+
+  function visit(pin) {
+    if (settings.popup) {
+      openPin(pin);
+    } else {
+      map.closePopup();
+    }
+    point(pin);
+    if (settings.focus) {
+      showInList(pin);
+    }
+  }
+
+  pins.forEach((pin) => {
+    pin.members = pin.listings.map((index) => listings[index]);
+    pin.members.forEach((listing) => {
+      listing.pin = pin;
+    });
+    pin.shown = [];
+    pin.marker = L.marker([pin.lat, pin.lon]);
+    pin.marker.on('click', (event) => {
+      if (state.tool === 'select') {
+        const all = pin.shown.every((listing) => state.selected.has(listing.index));
+        if (event.originalEvent && event.originalEvent.shiftKey) {
+          select(pin.shown, !all);
+        } else {
+          choose(all && state.selected.size === pin.shown.length ? [] : pin.shown);
+        }
+      } else if (state.tool === 'hand') {
+        visit(pin);
+      }
+    });
+    pin.marker.on('mouseover', () => heat(pin));
+    pin.marker.on('mouseout', () => cool(pin));
+  });
+  if (map) {
+    map.on('popupclose', () => {
+      const closed = state.openPin;
+      state.openPin = null;
+      if (closed && closed === state.current) {
+        point(null);
+      }
+    });
+    map.on('click', () => {
+      if (!state.openPin) {
+        point(null);
+      }
+    });
+  }
+
+  function fit() {
+    const spots = pins.filter((pin) => pin.shown.length).map((pin) => [pin.lat, pin.lon]);
+    if (map && spots.length) {
+      map.fitBounds(L.latLngBounds(spots).pad(0.08), {maxZoom: 16});
+    }
+  }
+
+  function setArea(corners) {
+    state.area = corners;
+    if (areaShape) {
+      areaShape.remove();
+    }
+    areaShape = corners && map ? L.polygon(corners, outline).addTo(map) : null;
+  }
+
+  // ---- selection, the bar below the map and the file toolbar ---------------------------------------------------
+
+  function select(items, on) {
+    for (const listing of items) {
+      if (on) {
+        state.selected.add(listing.index);
+      } else {
+        state.selected.delete(listing.index);
+      }
+    }
+    refresh();
+  }
+
+  /* Makes the listings the whole selection. */
+  function choose(items) {
+    state.selected = new Set(items.map((listing) => listing.index));
+    refresh();
+  }
+
+  const selection = () => listings.filter((listing) => state.selected.has(listing.index));
+
+  function markAll(items, status) {
+    items.forEach((listing) => setReview(listing, {status}));
+    refresh();
+  }
+
+  /* The bar shows what the tool in use or the state of the map offers: nothing while the map is only moved. */
+  function showContext(picked) {
+    const selecting = state.tool === 'select' || picked.length > 0;
+    const area = state.tool === 'draw' || Boolean(state.area);
+    element('context').hidden = !map || !(selecting || area);
+    element('context-picked').hidden = !selecting;
+    element('context-area').hidden = !area;
+    element('context-sep').hidden = !(selecting && area);
+    element('picked-count').textContent = picked.length ? `${count(picked.length)} selected` : 'Click pins or drag a box';
+    element('picked-count').title = 'A new selection replaces this one; hold Shift to add to it';
+    element('picked-count').classList.toggle('count', picked.length > 0);
+    for (const id of ['picked-include', 'picked-exclude', 'picked-clear']) {
+      element(id).hidden = !picked.length;
+    }
+    element('picked-unmark').hidden = !picked.some((listing) => review(listing).status);
+    element('select-shown').hidden = state.tool !== 'select' || picked.length >= state.shown.length;
+    const within = state.area ? listings.filter((item) => item.pin && inside(state.area, item.pin.lat, item.pin.lon)).length : 0;
+    element('area-label').textContent = state.area ? `Area: ${count(within)} inside` : 'Drag around an area';
+    element('clear-area').hidden = !state.area;
+  }
+
+  /* The file toolbar works on the selection, or on the listings shown when nothing is selected. */
+  function subject() {
+    const picked = selection();
+    return picked.length ? {items: picked, words: `${count(picked.length)} selected`}
+      : {items: state.shown, words: `${count(state.shown.length)} shown`};
+  }
+
+  function showFiles() {
+    const {items, words} = subject();
+    name(element('import'), 'Import marks, ratings and notes from an exported JSON file');
+    name(element('export-json'), `Export the ${words} listing(s) as JSON (loads again with --source)`);
+    name(element('export-csv'), `Export the ${words} listing(s) as CSV`);
+    name(element('save'), `Save the ${words} listing(s) to the saved list of find_housing.py`);
+    element('save').hidden = !data.live;
+    for (const id of ['export-json', 'export-csv', 'save']) {
+      element(id).disabled = !items.length;
+    }
+  }
+
+  async function save(items) {
+    try {
+      const reply = await post('save', {keys: items.map((listing) => listing.key)});
+      for (const listing of items) {
+        listing.saved_at = reply.saved[listing.key] || listing.saved_at;
+      }
+      tell(`Saved ${count(items.length)} listing(s); see find_housing.py --list-saved.`);
+      refresh();
+    } catch (error) {
+      complain(`The listings were not saved (${error.message}). Is find_housing.py still running?`);
+    }
+  }
+
+  // ---- export and import ---------------------------------------------------------------------------------------
+
+  const FIELDS = ['source', 'title', 'url', 'rent', 'bedrooms', 'bathrooms', 'sqft', 'property_type', 'location',
+    'body', 'saved_at', 'watch'];
+
+  function download(file, type, text) {
+    const link = make('a');
+    link.href = URL.createObjectURL(new Blob([text], {type}));
+    link.download = file;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+    tell(`Exported ${file}`);
+  }
+
+  function fileName(suffix) {
+    const place = (data.city || 'map').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'map';
+    return `rentals-${place}-${new Date().toISOString().slice(0, 10)}.${suffix}`;
+  }
+
+  function exportJson(items) {
+    const records = items.map((listing) => {
+      const record = Object.fromEntries(FIELDS.map((field) => [field, listing[field] === '' ? null : listing[field]]));
+      if (listing.area || listing.flags.length) {
+        record.fit = {area: listing.area, flags: listing.flags};
+      }
+      if (listing.review) {
+        record.review = listing.review;
+      }
+      if (listing.pin) {
+        const {lat, lon, approximate, place} = listing.pin;
+        record.place = {lat, lon, approximate, label: place};
+      }
+      return record;
+    });
+    const payload = {...(data.city ? {city: data.city} : {}), count: records.length, listings: records};
+    download(fileName('json'), 'application/json', `${JSON.stringify(payload, null, 2)}\n`);
+  }
+
+  function exportCsv(items) {
+    const cell = (value) => {
+      let text = value === null || value === undefined ? '' : String(value);
+      if (/^[=+\-@\t\r]/.test(text)) {
+        text = `'${text}`;  // a spreadsheet must not run a cell that starts like a formula
+      }
+      return /[",\n\r]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+    };
+    const head = ['title', 'rent', 'bedrooms', 'bathrooms', 'sqft', 'rent_per_sqft', 'property_type', 'location',
+      'area', 'source', 'url', 'status', 'rating', 'notes', 'saved', 'latitude', 'longitude', 'approximate'];
+    const rows = items.map((listing) => [
+      listing.title, listing.rent, listing.bedrooms, listing.bathrooms, listing.sqft,
+      listing.ppsf === null ? null : listing.ppsf.toFixed(2), listing.property_type, listing.location, listing.area,
+      listing.source, listing.url, STATUS_NAMES[review(listing).status] || '', review(listing).rating,
+      review(listing).notes, listing.saved_at ? 'yes' : '', listing.pin ? listing.pin.lat : null,
+      listing.pin ? listing.pin.lon : null, listing.pin ? (listing.pin.approximate ? 'yes' : 'no') : null,
+    ]);
+    download(fileName('csv'), 'text/csv', `${[head, ...rows].map((row) => row.map(cell).join(',')).join('\r\n')}\r\n`);
+  }
+
+  /* The review of an exported record, or null when it holds none that is usable. */
+  function importedReview(raw) {
+    if (!raw || typeof raw !== 'object') {
+      return null;
+    }
+    const status = raw.status === 'included' || raw.status === 'excluded' ? raw.status : null;
+    const rating = Number.isInteger(raw.rating) && raw.rating >= 1 && raw.rating <= 5 ? raw.rating : null;
+    const notes = typeof raw.notes === 'string' ? raw.notes.trim().slice(0, 2000) : '';
+    const updated = typeof raw.updated === 'string' ? raw.updated : new Date().toISOString();
+    return status || rating || notes ? {status, rating, notes, updated} : null;
+  }
+
+  /* Takes the marks, ratings and notes of an exported JSON file for the listings of this map; the newer one of
+     two reviews stays. Listings are matched as the script does: by address, else by source, title and rent. */
+  async function importReviews(file) {
+    let records;
+    try {
+      records = JSON.parse(await file.text()).listings;
+    } catch (error) {
+      records = null;
+    }
+    if (!Array.isArray(records)) {
+      complain(`${file.name} is not a JSON export of this map page.`);
+      return;
+    }
+    const byKey = new Map(listings.map((listing) => [listing.key, listing]));
+    let taken = 0;
+    let absent = 0;
+    for (const record of records) {
+      const found = importedReview(record && record.review);
+      if (!found) {
+        continue;
+      }
+      const key = record.url || [record.source, record.title, record.rent].map((part) => (part === null || part === undefined ? 'None' : String(part))).join('|');
+      const listing = byKey.get(key);
+      if (!listing) {
+        absent += 1;
+      } else if (newer(found, listing.review)) {
+        listing.review = found;
+        keep(listing);
+        taken += 1;
+      }
+    }
+    tell(`Marks imported for ${count(taken)} listing(s)` + (absent ? `; ${count(absent)} are not on this map.` : '.'));
+    refresh();
+  }
+
+  // ---- drawing everything again --------------------------------------------------------------------------------
+
+  function refresh() {
+    const focused = document.activeElement && document.activeElement.dataset.focus;
+    const lenient = element('keep-unknown').checked;
+    const tests = filtersInUse(lenient);
+    const pool = listings.filter((item) => tests.every((filter) => filter.test(item)));
+    state.shown = pool.filter((item) => !state.hiddenBands.has(bandOf(item.rent)));
+    const shown = new Set(state.shown);
+    const picked = selection();
+    document.body.classList.toggle('fading', settings.fade && picked.some((listing) => shown.has(listing)));
+    const loose = lenient ? tests : filtersInUse(true);
+    const missing = lenient ? 0
+      : listings.filter((item) => loose.every((filter) => filter.test(item))).length - pool.length;
+
+    for (const pin of pins) {
+      pin.shown = pin.members.filter((listing) => shown.has(listing));
+      if (!pin.shown.length) {
+        layer.removeLayer(pin.marker);
+        continue;
+      }
+      pin.marker.options.title = label(pin);
+      pin.marker.options.alt = label(pin);
+      pin.marker.setIcon(icon(pin));
+      layer.addLayer(pin.marker);
+    }
+    if (state.openPin) {
+      if (state.openPin.shown.length) {
+        bubble.setContent(popup(state.openPin));
+      } else {
+        map.closePopup();
+      }
+    }
+    if (state.current && !state.current.shown.length) {
+      point(null);
+    }
+    showLegend(pool);
+    showSummary();
+    showChips(tests, missing);
+    showList();
+    showContext(picked);
+    showFiles();
+    const again = focused && document.querySelector(`[data-focus="${focused}"]`);
+    if (again) {
+      again.focus({preventScroll: true});
+    }
+  }
+
+  // ---- tools on the map ----------------------------------------------------------------------------------------
+
+  const TOOLS = ['hand', 'select', 'draw'];
+
+  function setTool(tool) {
+    state.tool = tool;
+    for (const each of TOOLS) {
+      element(`tool-${each}`).setAttribute('aria-pressed', String(each === tool));
+    }
+    showContext(selection());
+    if (!map) {
+      return;
+    }
+    map.getContainer().classList.toggle('tool', tool !== 'hand');
+    for (const handler of [map.dragging, map.touchZoom, map.doubleClickZoom, map.boxZoom]) {
+      if (tool === 'hand') {
+        handler.enable();
+      } else {
+        handler.disable();
+      }
+    }
+    if (tool !== 'hand') {
+      map.closePopup();
+    }
+  }
+
+  if (map) {
+    const pane = map.getContainer();
+    let pressed = null;
+    let stroke = null;
+
+    // A press becomes a stroke only once it moves, so that a click on a pin still reaches the pin.
+    pane.addEventListener('pointerdown', (event) => {
+      if (state.tool !== 'hand' && event.isPrimary && event.button === 0
+          && !event.target.closest('.leaflet-control, .leaflet-popup')) {
+        pressed = {x: event.clientX, y: event.clientY, start: map.mouseEventToLatLng(event)};
+      }
+    });
+    pane.addEventListener('pointermove', (event) => {
+      if (!event.isPrimary) {
+        return;
+      }
+      if (pressed && !stroke && Math.hypot(event.clientX - pressed.x, event.clientY - pressed.y) > 4) {
+        pane.setPointerCapture(event.pointerId);
+        stroke = state.tool === 'draw' ? L.polyline([pressed.start], outline)
+          : L.rectangle([pressed.start, pressed.start], {...outline, color: SELECTED, fillColor: SELECTED});
+        stroke.start = pressed.start;
+        stroke.addTo(map);
+      }
+      if (!stroke) {
+        return;
+      }
+      const at = map.mouseEventToLatLng(event);
+      if (state.tool === 'draw') {
+        stroke.addLatLng(at);
+      } else {
+        stroke.setBounds(L.latLngBounds(stroke.start, at));
+      }
+    });
+    const finish = (event) => {
+      if (!event.isPrimary) {
+        return;
+      }
+      pressed = null;
+      if (!stroke) {
+        return;
+      }
+      const done = stroke;
+      stroke = null;
+      done.remove();
+      if (event.type !== 'pointerup') {
+        return;
+      }
+      if (state.tool === 'draw') {
+        const points = L.LineUtil.simplify(done.getLatLngs().map((corner) => map.latLngToLayerPoint(corner)), 3);
+        if (points.length < 3) {
+          return;
+        }
+        setArea(points.map((corner) => {
+          const {lat, lng} = map.layerPointToLatLng(corner);
+          return [lat, lng];
+        }));
+        refresh();  // the Area tool stays on: the next stroke draws the area again
+      } else {
+        const box = done.getBounds();
+        const caught = pins.filter((pin) => pin.shown.length && box.contains([pin.lat, pin.lon]))
+          .flatMap((pin) => pin.shown);
+        if (event.shiftKey) {
+          select(caught, true);
+        } else {
+          choose(caught);
+        }
+      }
+    };
+    pane.addEventListener('pointerup', finish);
+    pane.addEventListener('pointercancel', finish);
+  }
+
+  // ---- menu: cards, collapsing and width -----------------------------------------------------------------------
+
+  const settle = () => map && requestAnimationFrame(() => map.invalidateSize());
+  const scroller = element('scroller');
+
+  /* The listings card takes the room the other cards leave in the scroll area, or all of it when they leave
+     too little; its list scrolls inside it. */
+  function sizeList() {
+    const listing = card('listings');
+    if (listing.classList.contains('closed')) {
+      listing.style.height = '';
+      return;
+    }
+    const room = scroller.clientHeight - 20;
+    const rest = CARDS.slice(0, -1).reduce((left, id) => left - card(id).offsetHeight - 10, room);
+    listing.style.height = `${Math.max(120, rest >= Math.min(room, 320) ? rest : room)}px`;
+  }
+
+  function fold(id, open) {
+    card(id).classList.toggle('closed', !open);
+    element(`fold-${id}`).setAttribute('aria-expanded', String(open));
+    sizeList();
+  }
+
+  for (const id of CARDS) {
+    element(`fold-${id}`).addEventListener('click', () => fold(id, card(id).classList.contains('closed')));
+  }
+  if (window.ResizeObserver) {
+    const sizes = new ResizeObserver(sizeList);
+    [scroller, ...CARDS.slice(0, -1).map(card)].forEach((node) => sizes.observe(node));
+  }
+
+  // ---- settings ------------------------------------------------------------------------------------------------
+
+  function applySettings() {
+    document.body.classList.toggle('link', settings.link);
+    document.body.classList.toggle('snap', settings.snap);
+    heat(state.hot);
+  }
+
+  function showSettings(open) {
+    element('settings-panel').hidden = !open;
+    element('settings').setAttribute('aria-expanded', String(open));
+  }
+
+  for (const key of Object.keys(settings)) {
+    const box = element(`set-${key}`);
+    box.checked = settings[key];
+    box.addEventListener('change', () => {
+      settings[key] = box.checked;
+      try {
+        localStorage.setItem(LOCAL_SETTINGS, JSON.stringify(settings));
+      } catch (error) {
+        // the setting then lasts for this visit only
+      }
+      applySettings();
+      refresh();
+    });
+  }
+  element('settings').addEventListener('click', () => showSettings(element('settings-panel').hidden));
+  document.addEventListener('pointerdown', (event) => {
+    if (!event.target.closest('#settings-panel, #settings')) {
+      showSettings(false);
+    }
+  });
+  applySettings();
+
+  function setWidth(width, remember) {
+    if (width === null) {
+      document.body.style.removeProperty('--menu-width');
+    } else {
+      const most = Math.max(280, Math.min(760, window.innerWidth - 320));
+      document.body.style.setProperty('--menu-width', `${Math.round(Math.max(280, Math.min(most, width)))}px`);
+    }
+    settle();
+    if (!remember) {
+      return;
+    }
+    try {
+      if (width === null) {
+        localStorage.removeItem(LOCAL_WIDTH);
+      } else {
+        localStorage.setItem(LOCAL_WIDTH, document.body.style.getPropertyValue('--menu-width'));
+      }
+    } catch (error) {
+      // the width then lasts for this visit only
+    }
+  }
+
+  try {
+    const stored = parseInt(localStorage.getItem(LOCAL_WIDTH), 10);
+    if (stored) {
+      setWidth(stored, false);
+    }
+  } catch (error) {
+    // no stored width
+  }
+
+  const resizer = element('resizer');
+  const menuWidth = () => resizer.parentElement.getBoundingClientRect().width;
+  resizer.addEventListener('pointerdown', (event) => {
+    if (event.button !== 0) {
+      return;
+    }
+    event.preventDefault();
+    resizer.setPointerCapture(event.pointerId);
+    resizer.classList.add('dragging');
+  });
+  resizer.addEventListener('pointermove', (event) => {
+    if (resizer.classList.contains('dragging')) {
+      setWidth(event.clientX - resizer.parentElement.getBoundingClientRect().left, false);
+    }
+  });
+  for (const type of ['pointerup', 'pointercancel']) {
+    resizer.addEventListener(type, () => {
+      if (resizer.classList.contains('dragging')) {
+        resizer.classList.remove('dragging');
+        setWidth(menuWidth(), true);
+      }
+    });
+  }
+  resizer.addEventListener('dblclick', () => setWidth(null, true));
+  resizer.addEventListener('keydown', (event) => {
+    const step = {ArrowLeft: -24, ArrowRight: 24}[event.key];
+    if (step) {
+      event.preventDefault();
+      setWidth(menuWidth() + step, true);
+    }
+  });
+
+  element('collapse').addEventListener('click', () => {
+    const collapsed = document.body.classList.toggle('collapsed');
+    element('collapse').setAttribute('aria-expanded', String(!collapsed));
+    name(element('collapse'), collapsed ? 'Show the menu' : 'Hide the menu');
+    settle();
+  });
+
+  // ---- wiring --------------------------------------------------------------------------------------------------
+
+  for (const tool of TOOLS) {
+    element(`tool-${tool}`).addEventListener('click', () => setTool(tool));
+  }
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && !element('settings-panel').hidden) {
+      showSettings(false);
+      return;
+    }
+    if (event.target.closest('input, textarea, select, [role="separator"]') || event.ctrlKey || event.metaKey || event.altKey || !map) {
+      return;
+    }
+    const tool = {h: 'hand', s: 'select', d: 'draw', Escape: 'hand'}[event.key];
+    if (tool) {
+      setTool(tool);
+      if (event.key === 'Escape') {
+        map.closePopup();
+      }
+    } else if (event.key === 'f') {
+      fit();
+    }
+  });
+
+  element('filters').addEventListener('input', () => {
+    state.listLimit = LIST_STEP;
+    refresh();
+  });
+  element('sort').addEventListener('change', showList);
+  element('more').addEventListener('click', () => {
+    state.listLimit += LIST_STEP;
+    showList();
+  });
+  element('fit').addEventListener('click', fit);
+  element('clear-area').addEventListener('click', () => {
+    setArea(null);
+    refresh();
+  });
+  element('select-shown').addEventListener('click', () => select(state.shown, true));
+  element('picked-include').addEventListener('click', () => markAll(selection(), 'included'));
+  element('picked-exclude').addEventListener('click', () => markAll(selection(), 'excluded'));
+  element('picked-unmark').addEventListener('click', () => markAll(selection(), null));
+  element('picked-clear').addEventListener('click', () => select(selection(), false));
+  element('save').addEventListener('click', () => save(subject().items));
+  element('export-json').addEventListener('click', () => exportJson(subject().items));
+  element('export-csv').addEventListener('click', () => exportCsv(sorted(subject().items)));
+  element('import').addEventListener('click', () => element('import-file').click());
+  element('import-file').addEventListener('change', () => {
+    const [file] = element('import-file').files;
+    element('import-file').value = '';
+    if (file) {
+      importReviews(file);
+    }
+  });
+
+  if (matchMedia('(max-width: 720px)').matches) {
+    fold('summary', false);  // a phone has little room above the map; the card opens on a tap
+    fold('legend', false);
+  }
+  if (Array.isArray(data.area) && data.area.length > 2) {
+    setArea(data.area);  // the search area of the run, shown like an area drawn here
+  }
+  refresh();
+  sizeList();
+  if (data.live) {
+    // What was marked or saved through the serving script since the page was built, for a page that is reloaded.
+    fetch('state').then((response) => response.json()).then((changed) => {
+      for (const listing of listings) {
+        if (listing.key in changed.reviews) {
+          listing.review = changed.reviews[listing.key];
+        }
+        listing.saved_at = changed.saved[listing.key] || listing.saved_at;
+      }
+      refresh();
+    }).catch(() => complain('The serving script does not answer; marks, ratings and notes will not be stored.'));
+  }
+  if (map) {
+    fit();
+    if (!pins.length) {
+      complain('No listing could be placed on the map.');
+    }
+  }
+})();
+</script>
+</body>
+</html>

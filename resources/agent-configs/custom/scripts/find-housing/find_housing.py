@@ -19,6 +19,9 @@ HomeHarvest (github.com/ZacharyHampton/HomeHarvest); the Craigslist search is a 
 rental_agent/tools/web_tools.py; Zillow only answers a real browser, so that source loads the search page in
 Playwright's Chromium. Results are cached per source, and listings can be saved or watched for changes. The search can
 be limited to a polygon, given as points or drawn on the map page draw_area.html that the script serves locally.
+--source also takes files: the JSON an earlier run wrote, or a written map page. --format map geocodes the listings
+at Nominatim and shows them as pins on the map page map_view.html, where they can be filtered, marked, rated and
+exported; the script serves that page locally or writes it as one standalone file.
 Run with: uv run ~/.junie/custom/scripts/find-housing/find_housing.py --city "san francisco"
 """
 
@@ -38,6 +41,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
 import webbrowser
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -47,6 +51,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import ParseResult, urlencode, urljoin, urlparse
+
 
 try:
     import aiohttp
@@ -65,7 +70,7 @@ CONFIG_SECTION = 'find_housing'
 CONFIG_FILE_PARTS = ('.config', 'find_housing.cfg')
 DEFAULT_LIMIT = 1000
 DEFAULT_FORMAT = 'table'
-FORMAT_CHOICES = ('table', 'json')
+FORMAT_CHOICES = ('table', 'json', 'map')
 DEFAULT_CACHE_TTL_MINUTES = 30
 CONFIG_NUMBER_TYPES = {
     'min_rent': int,
@@ -94,6 +99,9 @@ SOURCE_DESCRIPTIONS = {
     'zillow': 'Zillow rental search page, loaded in Chromium; usually needs --headed to pass the bot check',
 }
 SOURCE_CHOICES = tuple(SOURCE_DESCRIPTIONS)
+SOURCE_KINDS = {'s': 'site', 'svc': 'site', 'site': 'site', 'j': 'json', 'json': 'json', 'm': 'map', 'map': 'map'}
+SOURCE_FILE_SUFFIXES = {'.json': 'json', '.html': 'map', '.htm': 'map'}
+SOURCE_SPEC_PATTERN = re.compile(r'([A-Za-z]+):(.*)', re.DOTALL)
 BROWSER_SOURCES = frozenset({'zillow'})
 ALL_SOURCES = 'all'
 DEFAULT_SOURCES = ('realtor',)
@@ -179,6 +187,46 @@ DRAW_CONTENT_POLICY = (
     "connect-src 'self' https://nominatim.openstreetmap.org; base-uri 'none'; form-action 'none'; "
     "frame-ancestors 'none'"
 )
+MAP_PAGE = Path(__file__).with_name('map_view.html')
+MAP_CONTENT_POLICY = (
+    "default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; "
+    "img-src https://tile.openstreetmap.org data:; connect-src 'self'; base-uri 'none'; form-action 'none'"
+)
+MAP_BODY_CHARACTERS = 2000
+MAP_DATA_PATTERN = re.compile(r'<script id="data" type="application/json">(.*?)</script>', re.DOTALL)
+REVIEW_STATUSES = ('included', 'excluded')
+REVIEW_NOTE_CHARACTERS = 2000
+GEOCODE_URL = 'https://nominatim.openstreetmap.org/search'
+GEOCODE_USER_AGENT = 'find-housing/1.0'
+GEOCODE_INTERVAL_SECONDS = 1.1
+GEOCODE_MAX_FAILURES = 3
+GEOCODE_SAVE_EVERY = 20
+GEOCODE_COARSE_CLASSES = frozenset({'highway', 'boundary'})
+RENT_BAND_COLORS = ('#0072b2', '#009e73', '#e69f00', '#d55e00', '#882255', '#332288')
+RENT_BAND_STEP = 50
+STREET_SUFFIXES = frozenset({
+    'aly', 'alley', 'ave', 'avenue', 'blvd', 'boulevard', 'cir', 'circle', 'ct', 'court', 'dr', 'drive', 'hwy',
+    'highway', 'ln', 'lane', 'loop', 'pkwy', 'parkway', 'pl', 'place', 'rd', 'road', 'sq', 'square', 'st', 'street',
+    'ter', 'terrace', 'trl', 'trail', 'way',
+})
+STREET_DIRECTIONS = frozenset({'n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw'})
+STREET_NUMBER_PATTERN = re.compile(
+    r'(\d{1,6})[A-Za-z]?(?:\s*-\s*\d{1,6}\b|\s+\d{1,6}(?=\s))*\s+'
+    r'(?!(?:beds?|bedrooms?|bd|br|baths?|ba|sq\w*|sf|units?|months?|weeks?|hours?|min|minutes?|miles?|story|car)\b)'
+    r'(?=\S)',
+    re.IGNORECASE,
+)
+UNIT_SUFFIX_PATTERN = re.compile(
+    r'[\s,]+(?:(?:apt|apartment|unit|ste|suite|bldg|building|lot|trlr|spc|fl|floor|rm)\b|#).*$', re.IGNORECASE,
+)
+BODY_ADDRESS_PATTERN = re.compile(
+    r'(?<![\w-])\d{2,5}\s+(?:[NSEW]\.?\s+)?(?:[A-Z0-9][\w\'.]*\s+){1,3}?(?:'
+    + '|'.join(sorted(name.capitalize() for name in STREET_SUFFIXES))
+    + r')\b',
+)
+URL_ADDRESS_PATTERN = re.compile(r'/([^/_]+)_([^/_]+)_([A-Z]{2})_(\d{5})(?:_|$)')
+ZIP_PATTERN = re.compile(r'\d{5}')
+DIRECTED_STREET_PATTERN = re.compile(r'^(\d+\w?) [NSEW] (?=\S)', re.IGNORECASE)
 DEFAULT_PORTS = {'http': 80, 'https': 443}
 SKIPPED_TAGS = frozenset({'script', 'style'})
 BLOCK_TAGS = frozenset({
@@ -367,7 +415,6 @@ CRAIGSLIST_CITY_MAPPINGS = {
     'yuma': 'yuma',
 }
 
-
 @dataclass
 class Listing:
     """One rental listing; every source fills the same fields, leaving unknown values as None."""
@@ -390,7 +437,6 @@ class Listing:
         """Identity used by the saved and watch stores."""
         return self.url or '|'.join(str(part) for part in (self.source, self.title, self.rent))
 
-
 LISTING_FIELD_TYPES: dict[str, type | tuple[type, ...]] = {
     'source': str,
     'title': str,
@@ -405,7 +451,6 @@ LISTING_FIELD_TYPES: dict[str, type | tuple[type, ...]] = {
     'saved_at': str,
     'watch': str,
 }
-
 
 def listing_from_dict(data: Any) -> Listing:
     """Rebuild a Listing from its JSON form, raising ValueError on anything that is not one."""
@@ -425,9 +470,8 @@ def listing_from_dict(data: Any) -> Listing:
         values['bathrooms'] = float(values['bathrooms'])
     return Listing(**values)
 
-
 Point = tuple[float, float]
-
+Place = tuple[float, float, bool, str | None]
 
 @dataclass(frozen=True)
 class SearchCriteria:
@@ -471,26 +515,23 @@ class SearchCriteria:
             area=args.area if isinstance(args.area, tuple) else (),
         )
 
-
 class FetchError(Exception):
     """Raised when a source request fails, returns an empty page, or returns an unexpected response."""
-
 
 class StoreError(Exception):
     """Raised when a saved, watch or area store cannot be read, written, or does not contain a referenced entry."""
 
+class MapError(Exception):
+    """Raised when a listing file or the map page cannot be read, or the output file cannot be written."""
 
 class DrawError(Exception):
     """Raised when no search area was drawn: the map page could not be served, or drawing was cancelled or timed out."""
 
-
 def _turn(origin: tuple[int, int], first: tuple[int, int], second: tuple[int, int]) -> int:
     return (first[0] - origin[0]) * (second[1] - origin[1]) - (first[1] - origin[1]) * (second[0] - origin[0])
 
-
 def _between(start: tuple[int, int], end: tuple[int, int], point: tuple[int, int]) -> bool:
     return all(min(low, high) <= value <= max(low, high) for low, high, value in zip(start, end, point, strict=True))
-
 
 def _segments_meet(a: tuple[int, int], b: tuple[int, int], c: tuple[int, int], d: tuple[int, int]) -> bool:
     """True when segment a-b shares at least one point with segment c-d."""
@@ -499,7 +540,6 @@ def _segments_meet(a: tuple[int, int], b: tuple[int, int], c: tuple[int, int], d
         return True
     ends = ((c, d, a), (c, d, b), (a, b, c), (a, b, d))
     return any(turn == 0 and _between(*end) for turn, end in zip(turns, ends, strict=True))
-
 
 def _is_simple(points: list[Point]) -> bool:
     """True when the closed outline through `points` encloses an area and no edges cross, touch or fold back."""
@@ -517,7 +557,6 @@ def _is_simple(points: list[Point]) -> bool:
         if any(_segments_meet(start, end, *edges[other]) for other in range(index + 2, last + 1)):
             return False
     return True
-
 
 def validate_area(raw: Any) -> tuple[Point, ...]:
     """Turn [latitude, longitude] pairs into the corners of a search polygon, raising ValueError when unusable."""
@@ -541,7 +580,6 @@ def validate_area(raw: Any) -> tuple[Point, ...]:
         raise ValueError('area outline must enclose an area without crossing or touching itself')
     return tuple(points)
 
-
 def parse_area_name(raw: str) -> str:
     """Normalise the name of a saved search area, raising ValueError when it is not a valid name."""
     name = raw.strip().lower()
@@ -550,7 +588,6 @@ def parse_area_name(raw: str) -> str:
             f'area name {raw!r} must be 1 to 40 letters, digits, "-" or "_", starting with a letter or digit'
         )
     return name
-
 
 def parse_area(raw: str) -> str | tuple[Point, ...]:
     """Parse --area: 'lat,lon;lat,lon;...' gives the polygon itself, anything else names a saved area."""
@@ -562,7 +599,6 @@ def parse_area(raw: str) -> str | tuple[Point, ...]:
         raise ValueError(f'area points must look like lat,lon;lat,lon;lat,lon, got {raw!r}') from None
     return validate_area(pairs)
 
-
 def area_contains(area: tuple[Point, ...], latitude: float, longitude: float) -> bool:
     """True when the point lies inside the polygon (even-odd rule)."""
     inside = False
@@ -572,22 +608,18 @@ def area_contains(area: tuple[Point, ...], latitude: float, longitude: float) ->
                 inside = not inside
     return inside
 
-
 def _in_area(area: tuple[Point, ...], latitude: float | None, longitude: float | None) -> bool:
     """False only when an area is set and a known position lies outside it."""
     return not area or latitude is None or longitude is None or area_contains(area, latitude, longitude)
-
 
 def area_bounds(area: tuple[Point, ...]) -> dict[str, float]:
     latitudes, longitudes = zip(*area, strict=True)
     return {'west': min(longitudes), 'east': max(longitudes), 'south': min(latitudes), 'north': max(latitudes)}
 
-
 def _miles_between(first: Point, second: Point) -> float:
     lat1, lon1, lat2, lon2 = map(math.radians, (*first, *second))
     chord = math.sin((lat2 - lat1) / 2) ** 2 + math.cos(lat1) * math.cos(lat2) * math.sin((lon2 - lon1) / 2) ** 2
     return 2 * EARTH_RADIUS_MILES * math.asin(math.sqrt(chord))
-
 
 def area_circle(area: tuple[Point, ...]) -> tuple[float, float, int]:
     """Return the centre (latitude, longitude) and the radius in whole miles of a circle covering the polygon."""
@@ -596,12 +628,10 @@ def area_circle(area: tuple[Point, ...]) -> tuple[float, float, int]:
     radius = max(_miles_between(centre, point) for point in area)
     return round(centre[0], AREA_DECIMALS), round(centre[1], AREA_DECIMALS), max(1, math.ceil(radius))
 
-
 def area_geojson(area: tuple[Point, ...]) -> dict[str, Any]:
     """Return the polygon as GeoJSON, which orders positions as longitude, latitude and closes the ring."""
     ring = [[longitude, latitude] for latitude, longitude in (*area, area[0])]
     return {'type': 'Polygon', 'coordinates': [ring]}
-
 
 def _parse_names(raw: str, label: str, choices: tuple[str, ...], *, allow_all: bool = False) -> list[str]:
     names = [name.strip().lower().replace('-', '_') for name in raw.split(',')]
@@ -615,58 +645,82 @@ def _parse_names(raw: str, label: str, choices: tuple[str, ...], *, allow_all: b
         selected.extend(choices if name == ALL_SOURCES else (name,))
     return list(dict.fromkeys(selected))
 
+def parse_source(raw: str) -> list[str]:
+    """Parse one --source value into source names: a site name, or "json:PATH" / "map:PATH" for a listing file.
+
+    The kind may be given as a prefix (s:, svc:, site:, j:, json:, m:, map:); without one, a site name is a site
+    and a path is told apart by its suffix (.json, .html, .htm). "all" selects every site.
+    """
+    value = raw.strip()
+    matched = SOURCE_SPEC_PATTERN.fullmatch(value)
+    kind = SOURCE_KINDS.get(matched.group(1).lower()) if matched else None
+    if kind:
+        value = matched.group(2).strip()
+    elif value.lower() in (*SOURCE_CHOICES, ALL_SOURCES):
+        kind = 'site'
+    else:
+        kind = SOURCE_FILE_SUFFIXES.get(Path(value).suffix.lower())
+    expected = f'{", ".join((*SOURCE_CHOICES, ALL_SOURCES))}, json:FILE or map:FILE'
+    if kind is None or not value:
+        raise ValueError(f'unknown source {raw.strip()!r}, expected one of {expected}')
+    if kind != 'site':
+        return [f'{kind}:{value}']
+    if value.lower() not in (*SOURCE_CHOICES, ALL_SOURCES):
+        raise ValueError(f'unknown source {value.lower()!r}, expected one of {expected}')
+    return list(SOURCE_CHOICES) if value.lower() == ALL_SOURCES else [value.lower()]
 
 def parse_sources(raw: str) -> list[str]:
-    """Parse a comma-separated source list ('all' selects every source), dropping duplicates and keeping order."""
-    return _parse_names(raw, 'source', SOURCE_CHOICES, allow_all=True)
+    """Parse the comma-separated source list of the config file, dropping duplicates and keeping order."""
+    parts = [part.strip() for part in raw.split(',')]
+    if not all(parts):
+        raise ValueError('source must be a comma-separated list without empty entries')
+    return list(dict.fromkeys(name for part in parts for name in parse_source(part)))
 
+def site_sources(sources: list[str]) -> list[str]:
+    """The sites among the parsed sources; a file source is written "kind:path", a site never holds a colon."""
+    return [source for source in sources if ':' not in source]
 
 def parse_property_types(raw: str) -> list[str]:
     """Parse a comma-separated property type list, dropping duplicates and keeping order."""
     return _parse_names(raw, 'property type', PROPERTY_TYPES)
 
-
 def _within(value: float | None, low: float | None, high: float | None) -> bool:
     return value is None or ((low is None or value >= low) and (high is None or value <= high))
-
 
 def matches_criteria(listing: Listing, criteria: SearchCriteria) -> bool:
     """Check the numeric and property type filters; a listing is rejected only by a known value that violates one."""
     return (
-        _within(listing.rent, criteria.min_rent, criteria.max_rent)
-        and _within(listing.bedrooms, criteria.min_bedrooms, criteria.max_bedrooms)
-        and _within(listing.bathrooms, criteria.min_bathrooms, criteria.max_bathrooms)
-        and _within(listing.sqft, criteria.min_sqft, criteria.max_sqft)
-        and (not criteria.property_types or listing.property_type in (None, *criteria.property_types))
+            _within(listing.rent, criteria.min_rent, criteria.max_rent)
+            and _within(listing.bedrooms, criteria.min_bedrooms, criteria.max_bedrooms)
+            and _within(listing.bathrooms, criteria.min_bathrooms, criteria.max_bathrooms)
+            and _within(listing.sqft, criteria.min_sqft, criteria.max_sqft)
+            and (not criteria.property_types or listing.property_type in (None, *criteria.property_types))
     )
-
 
 def cheapest_match(units: list[Listing], criteria: SearchCriteria | None) -> Listing | None:
     """Pick the cheapest unit of one property that matches the criteria (None when no unit does)."""
     kept = [unit for unit in units if criteria is None or matches_criteria(unit, criteria)]
     return min(kept, key=lambda unit: math.inf if unit.rent is None else unit.rent, default=None)
 
-
 def craigslist_subdomain(city: str) -> str:
     """Map a city name to its Craigslist subdomain, falling back to the name without spaces."""
     name = ' '.join(city.lower().split())
     return CRAIGSLIST_CITY_MAPPINGS.get(name, re.sub(r'[^a-z0-9]', '', name))
 
-
 def build_search_url(
-    city: str,
-    *,
-    min_rent: int | None = None,
-    max_rent: int | None = None,
-    min_bedrooms: int | None = None,
-    max_bedrooms: int | None = None,
-    min_bathrooms: float | None = None,
-    max_bathrooms: float | None = None,
-    min_sqft: int | None = None,
-    max_sqft: int | None = None,
-    property_types: tuple[str, ...] = (),
-    query: str | None = None,
-    area: tuple[Point, ...] = (),
+        city: str,
+        *,
+        min_rent: int | None = None,
+        max_rent: int | None = None,
+        min_bedrooms: int | None = None,
+        max_bedrooms: int | None = None,
+        min_bathrooms: float | None = None,
+        max_bathrooms: float | None = None,
+        min_sqft: int | None = None,
+        max_sqft: int | None = None,
+        property_types: tuple[str, ...] = (),
+        query: str | None = None,
+        area: tuple[Point, ...] = (),
 ) -> str:
     """Build a Craigslist apartment search URL with URL-encoded parameters.
 
@@ -701,20 +755,17 @@ def build_search_url(
     params.extend([('availabilityMode', '0'), ('sale_date', 'all dates'), ('sort', 'date')])
     return f'{base_url}?{urlencode(params)}'
 
-
 def _text(tag: Tag | None) -> str | None:
     if tag is None:
         return None
     text = ' '.join(tag.get_text(' ').split())
     return text or None
 
-
 def _parse_rent(text: str | None) -> int | None:
     if not text:
         return None
     match = re.search(r'\$\s*([\d,]+)', text)
     return int(match.group(1).replace(',', '')) if match else None
-
 
 def _parse_housing(text: str | None) -> tuple[int | None, float | None]:
     """Parse bedrooms and bathrooms from text like '2br / 1ba' or '2 bed/1 bath'. Studio counts as 0 bedrooms."""
@@ -730,11 +781,9 @@ def _parse_housing(text: str | None) -> tuple[int | None, float | None]:
     bathrooms = float(ba_match.group(1)) if ba_match else None
     return bedrooms, bathrooms
 
-
 def _parse_sqft(text: str | None) -> int | None:
     match = re.search(r'(\d[\d,]*)\s*(?:ft2|ft²|sq\.?\s?ft|sqft)(?![a-z])', text or '', re.IGNORECASE)
     return int(match.group(1).replace(',', '')) if match else None
-
 
 def _parse_card(card: Tag) -> Listing:
     link = card.find('a', href=True)
@@ -754,17 +803,14 @@ def _parse_card(card: Tag) -> Listing:
         location=location,
     )
 
-
 def parse_search_results(html: str, limit: int | None) -> list[Listing]:
     """Parse Craigslist search result cards into structured listings, keeping at most `limit` (None keeps all)."""
     soup = BeautifulSoup(html, 'html.parser')
     return [_parse_card(card) for card in soup.select(SEARCH_RESULT_SELECTOR)[:limit]]
 
-
 def _request_error(url: str, err: Exception) -> FetchError:
     reason = type(err).__name__ + (f': {err}' if str(err) else '')
     return FetchError(f'request to {url} failed ({reason})')
-
 
 async def _get_text(session: aiohttp.ClientSession, url: str) -> str:
     """GET a page and return its text, raising FetchError on network, HTTP, timeout, or decode failures."""
@@ -777,7 +823,6 @@ async def _get_text(session: aiohttp.ClientSession, url: str) -> str:
     except (aiohttp.ClientError, asyncio.TimeoutError) as err:
         raise _request_error(url, err) from err
 
-
 async def fetch_search_page(session: aiohttp.ClientSession, url: str) -> str:
     """Fetch a search results page, raising FetchError on network, HTTP, or empty-response failures."""
     html = await _get_text(session, url)
@@ -787,7 +832,6 @@ async def fetch_search_page(session: aiohttp.ClientSession, url: str) -> str:
     if BeautifulSoup(html, 'html.parser').select_one(markers) is None:
         raise FetchError(f'unexpected page markup from {url} (blocked, JS-only, or changed layout)')
     return html
-
 
 def _collect_posting_text(node: Tag, parts: list[str]) -> None:
     for child in node.children:
@@ -802,7 +846,6 @@ def _collect_posting_text(node: Tag, parts: list[str]) -> None:
             parts.append('\n')
         elif child.name not in SKIPPED_TAGS:
             _collect_posting_text(child, parts)
-
 
 async def fetch_posting_body(session: aiohttp.ClientSession, url: str) -> str | None:
     """Return the #postingbody text of a posting page, or None when the element is missing or empty."""
@@ -819,13 +862,11 @@ async def fetch_posting_body(session: aiohttp.ClientSession, url: str) -> str | 
     lines = (' '.join(line.split()) for line in ''.join(parts).split('\n'))
     return '\n'.join(line for line in lines if line) or None
 
-
 def _origin(parsed: ParseResult) -> tuple[str, str, int] | None:
     if parsed.scheme not in DEFAULT_PORTS or not parsed.hostname:
         return None
     port = parsed.port if parsed.port is not None else DEFAULT_PORTS[parsed.scheme]
     return parsed.scheme, parsed.hostname, port
-
 
 def is_valid_detail_url(url: str, search_url: str) -> bool:
     """Allow the search page's own origin, or Craigslist hosts on default ports; reject credentials and backslashes."""
@@ -842,7 +883,6 @@ def is_valid_detail_url(url: str, search_url: str) -> bool:
     host = origin[1]
     on_default_port = origin[2] == DEFAULT_PORTS[origin[0]]
     return on_default_port and (host == 'craigslist.org' or host.endswith('.craigslist.org'))
-
 
 async def fetch_posting_bodies(session: aiohttp.ClientSession, listings: list[Listing], search_url: str) -> None:
     """Fill Listing.body for each listing with a URL, with at most DETAIL_CONCURRENCY requests in flight, failing fast."""
@@ -879,17 +919,14 @@ async def fetch_posting_bodies(session: aiohttp.ClientSession, listings: list[Li
             raise error
         raise FetchError(f'unexpected error while fetching postings: {error!r}') from error
 
-
 def _positive_range(low: float | None, high: float | None) -> dict[str, float]:
     bounds = {'min': low, 'max': high}
     return {name: value for name, value in bounds.items() if value and value > 0}
-
 
 def _number(value: Any) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
         return None
     return float(value)
-
 
 def _numeric(value: Any) -> float | None:
     if isinstance(value, str):
@@ -897,28 +934,22 @@ def _numeric(value: Any) -> float | None:
         return float(match.group(1)) if match else None
     return _number(value)
 
-
 def _string(value: Any) -> str | None:
     if not isinstance(value, str):
         return None
     return ' '.join(value.split()) or None
 
-
 def _first_number(*values: Any) -> float | None:
     return next((number for number in map(_number, values) if number is not None), None)
-
 
 def _whole(value: float | None) -> int | None:
     return int(value) if value is not None else None
 
-
 def _dict(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
-
 def _dicts(value: Any) -> list[dict[str, Any]]:
     return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
-
 
 def _site_url(base_url: str, target: str | None) -> str | None:
     """Resolve a listing link against its source's site, rejecting links that leave that site."""
@@ -932,11 +963,9 @@ def _site_url(base_url: str, target: str | None) -> str | None:
     site = urlparse(base_url).hostname.removeprefix('www.')
     return url if url.startswith('https://') and (host == site or host.endswith(f'.{site}')) else None
 
-
 def _matches_query(listing: Listing, query: str | None) -> bool:
     haystack = ' '.join(filter(None, (listing.title, listing.location, listing.body))).lower()
     return all(word in haystack for word in (query or '').lower().split())
-
 
 def build_realtor_query(criteria: SearchCriteria) -> dict[str, Any]:
     """Build the HomeHarvest scrape_property arguments for a rental search, newest listings first.
@@ -966,7 +995,6 @@ def build_realtor_query(criteria: SearchCriteria) -> dict[str, Any]:
         'boundary': area_geojson(criteria.area) if criteria.area else None,
     }
     return {name: value for name, value in query.items() if value is not None}
-
 
 @contextmanager
 def _realtor_boundary(boundary: dict[str, Any] | None) -> Iterator[None]:
@@ -1002,7 +1030,6 @@ def _realtor_boundary(boundary: dict[str, Any] | None) -> Iterator[None]:
     finally:
         homeharvest.RealtorScraper = scraper
 
-
 def fetch_realtor_results(query: dict[str, Any]) -> list[Any]:
     """Run a blocking HomeHarvest search and return its raw Realtor.com results."""
     try:
@@ -1019,7 +1046,6 @@ def fetch_realtor_results(query: dict[str, Any]) -> list[Any]:
         raise FetchError(f'unexpected HomeHarvest result ({type(results).__name__} instead of a list)')
     return results
 
-
 def _realtor_bathrooms(description: dict[str, Any]) -> float | None:
     bathrooms = _first_number(description.get('baths'), _numeric(description.get('baths_consolidated')))
     full, half = _number(description.get('baths_full')), _number(description.get('baths_half'))
@@ -1027,12 +1053,10 @@ def _realtor_bathrooms(description: dict[str, Any]) -> float | None:
         bathrooms = (full or 0) + (half or 0) / 2
     return bathrooms
 
-
 def _realtor_url(result: dict[str, Any]) -> str | None:
     href, permalink = _string(result.get('href')), _string(result.get('permalink'))
     target = href or (f'/rentals/details/{permalink}' if permalink else None)
     return _site_url(REALTOR_BASE_URL, target)
-
 
 def _parse_realtor_units(result: dict[str, Any]) -> list[Listing]:
     """Turn one raw result into a Listing per rentable unit (one Listing when it has no unit list)."""
@@ -1059,7 +1083,6 @@ def _parse_realtor_units(result: dict[str, Any]) -> list[Listing]:
         ))
     return listings
 
-
 def parse_realtor_results(results: list[Any], criteria: SearchCriteria) -> list[Listing]:
     """Parse raw HomeHarvest results; a property is listed by its cheapest unit matching the criteria."""
     listings: list[Listing] = []
@@ -1075,13 +1098,11 @@ def parse_realtor_results(results: list[Any], criteria: SearchCriteria) -> list[
             listings.append(listing)
     return listings
 
-
 async def search_realtor(session: aiohttp.ClientSession, criteria: SearchCriteria) -> list[Listing]:
     where = 'the search area' if criteria.area else criteria.city
     print(f'searching Realtor.com rentals in {where} through HomeHarvest', file=sys.stderr)
     results = await asyncio.to_thread(fetch_realtor_results, build_realtor_query(criteria))
     return parse_realtor_results(results, criteria)
-
 
 async def fetch_rendered_html(url: str, wait_selector: str, *, headed: bool = False) -> str:
     """Load a page in Chromium (new headless mode unless `headed`); return its HTML once `wait_selector` is attached."""
@@ -1119,20 +1140,19 @@ async def fetch_rendered_html(url: str, wait_selector: str, *, headed: bool = Fa
         reason = (str(err).splitlines() or [type(err).__name__])[0]
         raise FetchError(f'browser navigation to {url} failed ({reason})') from err
 
-
 def build_zillow_url(
-    city: str,
-    *,
-    min_rent: int | None = None,
-    max_rent: int | None = None,
-    min_bedrooms: int | None = None,
-    max_bedrooms: int | None = None,
-    min_bathrooms: float | None = None,
-    min_sqft: int | None = None,
-    max_sqft: int | None = None,
-    property_types: tuple[str, ...] = (),
-    query: str | None = None,
-    area: tuple[Point, ...] = (),
+        city: str,
+        *,
+        min_rent: int | None = None,
+        max_rent: int | None = None,
+        min_bedrooms: int | None = None,
+        max_bedrooms: int | None = None,
+        min_bathrooms: float | None = None,
+        min_sqft: int | None = None,
+        max_sqft: int | None = None,
+        property_types: tuple[str, ...] = (),
+        query: str | None = None,
+        area: tuple[Point, ...] = (),
 ) -> str:
     """Build the Zillow rentals search URL for a free-form city name, with filters as a searchQueryState parameter.
 
@@ -1156,18 +1176,15 @@ def build_zillow_url(
     state['filterState'] = {**ZILLOW_RENTALS_ONLY, **filters}
     return f'{url}?{urlencode({"searchQueryState": json.dumps(state, separators=(",", ":"))})}'
 
-
 def _zillow_price(item: dict[str, Any]) -> float | None:
     price = item.get('price')
     return _first_number(item.get('unformattedPrice'), _parse_rent(price if isinstance(price, str) else None))
-
 
 def _zillow_property_type(result: dict[str, Any]) -> str | None:
     if result.get('isBuilding') is True:
         return 'apartment'
     home_type = _dict(_dict(result.get('hdpData')).get('homeInfo')).get('homeType')
     return ZILLOW_PROPERTY_TYPES.get(home_type) if isinstance(home_type, str) else None
-
 
 def _parse_zillow_units(result: dict[str, Any]) -> list[Listing]:
     """Turn one search result into a Listing per unit type (one Listing when it is a single home)."""
@@ -1188,7 +1205,6 @@ def _parse_zillow_units(result: dict[str, Any]) -> list[Listing]:
         ))
     return listings
 
-
 def parse_zillow_results(html: str, url: str, criteria: SearchCriteria | None = None) -> list[Listing]:
     """Parse a Zillow search page's __NEXT_DATA__ results; a building is listed by its cheapest matching unit."""
     script = BeautifulSoup(html, 'html.parser').select_one(ZILLOW_DATA_SELECTOR)
@@ -1208,7 +1224,6 @@ def parse_zillow_results(html: str, url: str, criteria: SearchCriteria | None = 
             listings.append(cheapest_match(_parse_zillow_units(result), criteria))
     return [listing for listing in listings if listing is not None]
 
-
 async def search_zillow(session: aiohttp.ClientSession, criteria: SearchCriteria) -> list[Listing]:
     url = build_zillow_url(
         criteria.city,
@@ -1226,7 +1241,6 @@ async def search_zillow(session: aiohttp.ClientSession, criteria: SearchCriteria
     print(f'searching {url} in a browser', file=sys.stderr)
     html = await fetch_rendered_html(url, ZILLOW_DATA_SELECTOR, headed=criteria.headed)
     return parse_zillow_results(html, url, criteria)[:criteria.limit]
-
 
 async def search_craigslist(session: aiohttp.ClientSession, criteria: SearchCriteria) -> list[Listing]:
     url = build_search_url(
@@ -1251,42 +1265,35 @@ async def search_craigslist(session: aiohttp.ClientSession, criteria: SearchCrit
         await fetch_posting_bodies(session, listings, url)
     return listings
 
-
 SOURCE_SEARCHES = {'realtor': search_realtor, 'craigslist': search_craigslist, 'zillow': search_zillow}
-
 
 def _app_dir(variable: str, *fallback: str) -> Path:
     root = os.environ.get(variable, '')
     return (Path(root) if os.path.isabs(root) else Path.home().joinpath(*fallback)) / APP_DIR_NAME
 
-
 def cache_dir() -> Path:
     return _app_dir('XDG_CACHE_HOME', '.cache')
-
 
 def data_dir() -> Path:
     return _app_dir('XDG_DATA_HOME', '.local', 'share')
 
-
 def saved_path() -> Path:
     return data_dir() / 'saved.json'
-
 
 def watch_path() -> Path:
     return data_dir() / 'watch.json'
 
-
 def areas_path() -> Path:
     return data_dir() / 'areas.json'
 
+def reviews_path() -> Path:
+    return data_dir() / 'reviews.json'
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
 
-
 def _timestamp() -> str:
     return _now().isoformat(timespec='seconds')
-
 
 def _write_json(path: Path, payload: dict[str, Any]) -> None:
     """Write JSON atomically, readable by the owner only."""
@@ -1301,7 +1308,6 @@ def _write_json(path: Path, payload: dict[str, Any]) -> None:
         temporary.unlink(missing_ok=True)
         raise
 
-
 def _criteria_digest(criteria: SearchCriteria, ignored: tuple[str, ...], **extra: Any) -> str:
     fields = {key: value for key, value in asdict(criteria).items() if key not in ignored}
     if not criteria.area:
@@ -1310,10 +1316,8 @@ def _criteria_digest(criteria: SearchCriteria, ignored: tuple[str, ...], **extra
     fields['property_types'] = sorted(criteria.property_types)
     return hashlib.sha256(json.dumps({**fields, **extra}, sort_keys=True).encode('utf-8')).hexdigest()[:24]
 
-
 def cache_path(source: str, criteria: SearchCriteria) -> Path:
     return cache_dir() / f'{source}-{_criteria_digest(criteria, ("limit", "headed"), version=STORE_VERSION)}.json'
-
 
 def load_cached(source: str, criteria: SearchCriteria, ttl_minutes: int) -> list[Listing] | None:
     """Return the cached listings of the same search no older than `ttl_minutes`, else None.
@@ -1338,7 +1342,6 @@ def load_cached(source: str, criteria: SearchCriteria, ttl_minutes: int) -> list
     print(f'using cached {source} results from {int(age // 60)} min ago (--refresh fetches again)', file=sys.stderr)
     return listings
 
-
 def store_cached(source: str, criteria: SearchCriteria, listings: list[Listing]) -> None:
     """Cache one source's listings and drop cache entries older than CACHE_MAX_AGE_SECONDS; failures only warn."""
     payload = {
@@ -1352,13 +1355,12 @@ def store_cached(source: str, criteria: SearchCriteria, listings: list[Listing])
     except OSError as err:
         print(f'could not update the cache in {cache_dir()} ({err})', file=sys.stderr)
         return
-    for entry in cache_dir().glob('*.json'):
+    for entry in cache_dir().glob('*-*.json'):  # the search entries only: geocode.json is kept
         try:
             if time.time() - entry.stat().st_mtime > CACHE_MAX_AGE_SECONDS:
                 entry.unlink()
         except OSError:
             continue  # another run removed it first, or it cannot be removed: pruning is best effort
-
 
 def _read_store(path: Path, section: str, kind: type) -> Any:
     """Read one section of a store file; a missing file is an empty store, a malformed one a StoreError."""
@@ -1373,7 +1375,6 @@ def _read_store(path: Path, section: str, kind: type) -> Any:
         raise StoreError(f'{path} has no valid version {STORE_VERSION} {section!r} section; fix or remove it')
     return content
 
-
 @contextmanager
 def _store_lock() -> Iterator[None]:
     """Hold an exclusive lock so concurrent runs do not lose each other's saved or watch updates."""
@@ -1387,13 +1388,11 @@ def _store_lock() -> Iterator[None]:
         fcntl.flock(handle, fcntl.LOCK_EX)
         yield
 
-
 def _write_store(path: Path, section: str, content: Any) -> None:
     try:
         _write_json(path, {'version': STORE_VERSION, section: content})
     except OSError as err:
         raise StoreError(f'cannot write {path} ({err})') from err
-
 
 def load_saved() -> list[Listing]:
     path = saved_path()
@@ -1401,7 +1400,6 @@ def load_saved() -> list[Listing]:
         return [listing_from_dict(item) for item in _read_store(path, 'listings', list)]
     except ValueError as err:
         raise StoreError(f'{path} holds an invalid listing ({err}); fix or remove it') from err
-
 
 def resolve_refs(listings: list[Listing], refs: list[str]) -> list[Listing]:
     """Resolve result numbers (1-based) or URLs to listings, raising StoreError for any that match nothing."""
@@ -1418,7 +1416,6 @@ def resolve_refs(listings: list[Listing], refs: list[str]) -> list[Listing]:
             raise StoreError(f'no listing with URL {ref} in this list')
     return selected
 
-
 def save_listings(selected: list[Listing]) -> None:
     """Add listings to the saved store, keeping the original save time of ones already there."""
     with _store_lock():
@@ -1428,7 +1425,6 @@ def save_listings(selected: list[Listing]) -> None:
             listing.saved_at = previous.saved_at if previous else _timestamp()
             saved[listing.key] = listing
         _write_store(saved_path(), 'listings', [{**asdict(listing), 'watch': None} for listing in saved.values()])
-
 
 def mark_saved(listings: list[Listing]) -> None:
     """Set saved_at on listings that are in the saved store; an unreadable store only warns."""
@@ -1440,6 +1436,35 @@ def mark_saved(listings: list[Listing]) -> None:
     for listing in listings:
         listing.saved_at = saved.get(listing.key)
 
+def _review(raw: Any) -> dict[str, Any] | None:
+    """Keep the valid parts of a listing review: status, rating 1 to 5 and notes; None when it says nothing."""
+    review = _dict(raw)
+    status = review.get('status') if review.get('status') in REVIEW_STATUSES else None
+    rating = _number(review.get('rating'))
+    rating = int(rating) if rating in range(1, 6) else None
+    notes = review.get('notes').strip()[:REVIEW_NOTE_CHARACTERS] if isinstance(review.get('notes'), str) else ''
+    if not (status or rating or notes):
+        return None
+    return {'status': status, 'rating': rating, 'notes': notes, 'updated': _string(review.get('updated')) or ''}
+
+def load_reviews() -> dict[str, dict[str, Any]]:
+    """Return the stored reviews by listing key, without the ones that say nothing."""
+    stored = _read_store(reviews_path(), 'reviews', dict)
+    return {key: review for key, review in ((key, _review(value)) for key, value in stored.items()) if review}
+
+def save_review(key: str, raw: Any) -> dict[str, Any] | None:
+    """Store the review of one listing, or remove it when the review says nothing; returns what was stored."""
+    review = _review(raw)
+    if review:
+        review['updated'] = _timestamp()
+    with _store_lock():
+        reviews = load_reviews()
+        if review:
+            reviews[key] = review
+        else:
+            reviews.pop(key, None)
+        _write_store(reviews_path(), 'reviews', reviews)
+    return review
 
 def apply_watch(listings: list[Listing], sources: list[str], criteria: SearchCriteria) -> None:
     """Flag each listing as new, changed (rent differs) or seen against earlier runs of the same search."""
@@ -1461,7 +1486,6 @@ def apply_watch(listings: list[Listing], sources: list[str], criteria: SearchCri
         searches = {key: search for key, search in searches.items() if _dict(search).get('seen')}
         _write_store(watch_path(), 'searches', searches)
 
-
 async def run_search(args: argparse.Namespace) -> list[Listing]:
     """Search the selected sources in order, failing fast, until the requested page and one more listing are found.
 
@@ -1469,12 +1493,13 @@ async def run_search(args: argparse.Namespace) -> list[Listing]:
     the same limit, whatever earlier sources returned, so that it returns the same listings for every page.
     """
     criteria = SearchCriteria.from_args(args)
+    sites = site_sources(args.source)
     wanted = None if criteria.limit is None else args.page * criteria.limit + 1
     use_cache = args.cache_ttl > 0
     listings: list[Listing] = []
     timeout = aiohttp.ClientTimeout(total=REQUEST_TIMEOUT_SECONDS)
     async with aiohttp.ClientSession(timeout=timeout, headers={'User-Agent': USER_AGENT}) as session:
-        for source in args.source:
+        for source in sites:
             if wanted is not None and len(listings) >= wanted:
                 break
             share = replace(criteria, limit=wanted)
@@ -1484,12 +1509,11 @@ async def run_search(args: argparse.Namespace) -> list[Listing]:
                 try:
                     found = await SOURCE_SEARCHES[source](session, share)
                 except FetchError as err:
-                    raise FetchError(f'{source}: {err}' if len(args.source) > 1 else str(err)) from err
+                    raise FetchError(f'{source}: {err}' if len(sites) > 1 else str(err)) from err
                 if use_cache and found:
                     store_cached(source, share, found)
             listings.extend(found)
     return listings[:wanted]
-
 
 def select_page(args: argparse.Namespace, listings: list[Listing]) -> tuple[list[Listing], bool]:
     """Cut the search results down to the requested page and tell whether more results follow it."""
@@ -1497,7 +1521,6 @@ def select_page(args: argparse.Namespace, listings: list[Listing]) -> tuple[list
         return listings, False
     end = args.page * args.limit
     return listings[end - args.limit:end], len(listings) > end
-
 
 def apply_stores(args: argparse.Namespace, listings: list[Listing]) -> list[Listing]:
     """Mark saved listings, then apply --watch/--new-only and --save to this run's results."""
@@ -1512,7 +1535,6 @@ def apply_stores(args: argparse.Namespace, listings: list[Listing]) -> list[List
         print(f'saved {len(selected)} listing(s) to {saved_path()}', file=sys.stderr)
     return listings
 
-
 def run_saved_command(args: argparse.Namespace) -> list[Listing]:
     """Handle --list-saved and --unsave: return the saved listings after removing the referenced ones."""
     if not args.unsave:
@@ -1525,14 +1547,12 @@ def run_saved_command(args: argparse.Namespace) -> list[Listing]:
     print(f'removed {len(removed)} saved listing(s) from {saved_path()}', file=sys.stderr)
     return saved
 
-
 def check_stores(args: argparse.Namespace) -> None:
     """Fail before any network request when a store this run must update is unreadable."""
     if args.save:
         load_saved()
     if args.watch:
         _read_store(watch_path(), 'searches', dict)
-
 
 def load_areas() -> dict[str, tuple[Point, ...]]:
     """Return the saved search areas by name."""
@@ -1542,13 +1562,11 @@ def load_areas() -> dict[str, tuple[Point, ...]]:
     except ValueError as err:
         raise StoreError(f'{path} holds an invalid area ({err}); fix or remove it') from err
 
-
 def save_area(name: str, points: tuple[Point, ...]) -> None:
     """Add or replace one saved search area."""
     with _store_lock():
         areas = {**load_areas(), name: points}
         _write_store(areas_path(), 'areas', {key: [list(point) for point in value] for key, value in areas.items()})
-
 
 def resolve_area(area: str | tuple[Point, ...] | None) -> tuple[Point, ...]:
     """Turn the --area value into polygon corners, looking a name up in the saved areas."""
@@ -1560,16 +1578,14 @@ def resolve_area(area: str | tuple[Point, ...] | None) -> tuple[Point, ...]:
         raise StoreError(f'no saved area {area!r} in {areas_path()} (saved: {known}); draw it with --draw {area}')
     return areas[area]
 
-
 def render_draw_page(city: str, points: tuple[Point, ...], nonce: str) -> str:
     """Fill the map page template with the city to show, the polygon to start from and the script nonce."""
     settings = json.dumps({'city': city, 'points': points, 'maxPoints': AREA_MAX_POINTS}).replace('<', '\\u003c')
     template = DRAW_PAGE.read_text(encoding='utf-8')
     return template.replace('__NONCE__', nonce).replace('__SETTINGS__', settings)
 
-
 def _draw_handler(
-    token: str, page: bytes, policy: str, outcome: dict[str, Any], done: threading.Event,
+        token: str, page: bytes, policy: str, outcome: dict[str, Any], done: threading.Event,
 ) -> type[BaseHTTPRequestHandler]:
     """Build the request handler of the map page: it serves the page and takes the drawn polygon or a cancel."""
 
@@ -1625,7 +1641,6 @@ def _draw_handler(
 
     return Handler
 
-
 def open_browser(url: str) -> bool:
     """Open `url` in the default browser, which gets /dev/null as its output instead of this script's.
 
@@ -1646,7 +1661,6 @@ def open_browser(url: str) -> bool:
         os.dup2(outputs[1], 2)
         for descriptor in (null, *outputs):
             os.close(descriptor)
-
 
 def draw_area(city: str, initial: tuple[Point, ...] = ()) -> tuple[Point, ...]:
     """Serve the map page on a loopback port, open it in the browser and return the polygon drawn there."""
@@ -1677,7 +1691,6 @@ def draw_area(city: str, initial: tuple[Point, ...] = ()) -> tuple[Point, ...]:
         raise DrawError('drawing the search area was cancelled')
     raise DrawError(f'no search area was drawn within {DRAW_TIMEOUT_SECONDS} s')
 
-
 def select_area(args: argparse.Namespace) -> tuple[Point, ...]:
     """Return the polygon to search in: drawn now and saved (--draw), taken from --area, or empty for the whole city."""
     if args.draw is None:
@@ -1694,10 +1707,487 @@ def select_area(args: argparse.Namespace) -> tuple[Point, ...]:
         )
     return points
 
+def geocode_cache_path() -> Path:
+    return cache_dir() / 'geocode.json'
+
+def normalize_query(query: str) -> str:
+    """Bring a place query into the form that is sent to the geocoder and keys its cache."""
+    return re.sub(r'\s*,(?:\s*,)*\s*', ', ', ' '.join(query.lower().replace('.', ' ').split())).strip(', ')
+
+def street_address(text: str | None) -> str | None:
+    """Return the street address `text` starts with, without unit, further house numbers or trailing text, else None."""
+    head = ' '.join((text or '').split('|')[0].split())
+    match = STREET_NUMBER_PATTERN.match(head)
+    if not match:
+        return None
+    words = UNIT_SUFFIX_PATTERN.sub('', head[match.end():]).replace('.', ' ').split()
+    for index, word in enumerate(words[1:], start=1):
+        if word.lower() in STREET_SUFFIXES:
+            follows = words[index + 1:index + 2]
+            words = words[:index + 1] + [name for name in follows if name.lower() in STREET_DIRECTIONS]
+            break
+    return ' '.join([match.group(1), *words]) if words else None
+
+def body_address(body: str | None) -> str | None:
+    """Return the first street address written out in a listing description, else None."""
+    found = (street_address(match.group(0)) for match in BODY_ADDRESS_PATTERN.finditer(body or ''))
+    return next((street for street in found if street), None)
+
+def url_address(url: str | None) -> tuple[str | None, str | None]:
+    """Return the (address query, ZIP code) a Realtor.com style listing URL carries, each None when it has none."""
+    match = URL_ADDRESS_PATTERN.search(urlparse(url or '').path)
+    if not match:
+        return None, None
+    street, city, state, zip_code = match.groups()
+    street = street_address(street.replace('-', ' '))
+    return (f"{street}, {city.replace('-', ' ')}, {state} {zip_code}" if street else None), zip_code
+
+def geocode_queries(listing: Listing, zip_code: str | None = None) -> list[tuple[str, bool]]:
+    """The places to look one listing up at, best first, each with whether it only approximates the address.
+
+    Tried in turn: the street address in the title, the one in the listing URL, the first one in the description,
+    the title as the name of a community, then the ZIP code and the town. `zip_code` is used when the URL has none.
+    """
+    by_url, url_zip = url_address(listing.url)
+    zip_code = url_zip or zip_code
+    region = ' '.join(filter(None, (listing.location, zip_code)))
+    by_title = street_address(listing.title)
+    name = None if by_title else ' '.join((listing.title or '').split('|')[0].split())
+    queries = [(f'{by_title}, {region}', False)] if by_title and region else []
+    if by_url:
+        queries.append((by_url, False))
+    queries += [(f'{place}, {region}', False) for place in (body_address(listing.body), name) if place and region]
+    queries += [(place, True) for place in (zip_code, listing.location) if place]
+    unique: dict[str, tuple[str, bool]] = {}
+    for query, rough in queries:
+        unique.setdefault(normalize_query(query), (query, rough))
+    return list(unique.values())
+
+def _coordinate(value: Any, limit: int) -> float | None:
+    try:
+        number = float(value) if isinstance(value, (str, int, float)) and not isinstance(value, bool) else None
+    except ValueError:
+        return None
+    return number if number is not None and -limit <= number <= limit else None
+
+def request_geocode(query: str) -> Place | None:
+    """Ask Nominatim where a place is: latitude, longitude, whether the answer is coarse, and its ZIP code.
+
+    Coarse means a street, town or ZIP code area was found instead of a building. None when Nominatim knows no such
+    place; FetchError when it gave no usable answer.
+    """
+    place = {'postalcode': query} if ZIP_PATTERN.fullmatch(query) else {'q': query}
+    url = f"{GEOCODE_URL}?{urlencode({'format': 'json', 'limit': 1, 'countrycodes': 'us', 'addressdetails': 1, **place})}"
+    request = urllib.request.Request(url, headers={'User-Agent': GEOCODE_USER_AGENT})
+    try:
+        with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
+            hits = json.load(response)
+    except (OSError, ValueError) as err:
+        raise FetchError(f'geocoding {query!r} failed ({type(err).__name__}: {err})') from err
+    if not isinstance(hits, list):
+        raise FetchError(f'geocoding {query!r} returned an unexpected response')
+    if not hits:
+        return None
+    hit = _dict(hits[0])
+    latitude, longitude = _coordinate(hit.get('lat'), 90), _coordinate(hit.get('lon'), 180)
+    if latitude is None or longitude is None:
+        raise FetchError(f'geocoding {query!r} returned no usable position')
+    kind = hit.get('class')
+    coarse = kind in GEOCODE_COARSE_CLASSES or (kind == 'place' and hit.get('type') != 'house')
+    zip_code = ZIP_PATTERN.match(_string(_dict(hit.get('address')).get('postcode')) or '')
+    return latitude, longitude, coarse, zip_code.group(0) if zip_code else None
+
+class Geocoder:
+    """Looks places up at Nominatim, one request per GEOCODE_INTERVAL_SECONDS, and remembers every answer on disk.
+
+    A place Nominatim does not know is remembered as well; a failed request is not, and after
+    GEOCODE_MAX_FAILURES of them in a row the remaining places are answered from the cache only.
+    """
+
+    def __init__(self) -> None:
+        self.path = geocode_cache_path()
+        self.known = self._load()
+        self.requests = 0
+        self._failures = 0
+        self._unsaved = 0
+        self._last_request: float | None = None
+
+    def _load(self) -> dict[str, Place | None]:
+        try:
+            places = _dict(json.loads(self.path.read_text(encoding='utf-8'))).get('places')
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError, RecursionError) as err:
+            print(f'ignoring the unreadable geocode cache {self.path} ({type(err).__name__}: {err})', file=sys.stderr)
+            return {}
+        known: dict[str, Place | None] = {}
+        for query, place in _dict(places).items():
+            if place is None:
+                known[query] = None
+            elif isinstance(place, list) and len(place) == 4 and isinstance(place[2], bool):
+                latitude, longitude = _coordinate(place[0], 90), _coordinate(place[1], 180)
+                if latitude is not None and longitude is not None:
+                    known[query] = (latitude, longitude, place[2], _string(place[3]))
+        return known
+
+    def save(self) -> None:
+        """Write the answers gathered since the last save; a failure only warns."""
+        if not self._unsaved:
+            return
+        try:
+            _write_json(self.path, {'version': STORE_VERSION, 'places': self.known})
+        except OSError as err:
+            print(f'could not update the geocode cache {self.path} ({err})', file=sys.stderr)
+        self._unsaved = 0
+
+    def _pause(self) -> None:
+        if self._last_request is not None:
+            time.sleep(max(0.0, GEOCODE_INTERVAL_SECONDS - (time.monotonic() - self._last_request)))
+        self._last_request = time.monotonic()
+
+    def locate(self, query: str) -> Place | None:
+        """Return where a place is, from the cache when it was asked for before; None when it is not known."""
+        key = normalize_query(query)
+        if key in self.known:
+            return self.known[key]
+        if self._failures >= GEOCODE_MAX_FAILURES:
+            return None
+        self._pause()
+        self.requests += 1
+        try:
+            place = request_geocode(key)
+        except FetchError as err:
+            self._failures += 1
+            print(err, file=sys.stderr)
+            if self._failures == GEOCODE_MAX_FAILURES:
+                print('geocoding stopped after repeated failures; places not yet looked up stay unmapped',
+                      file=sys.stderr)
+            return None
+        self._failures = 0
+        self.known[key] = place
+        self._unsaved += 1
+        if self._unsaved >= GEOCODE_SAVE_EVERY:
+            self.save()
+            print(f'geocoding: {self.requests} places looked up so far', file=sys.stderr)
+        return place
+
+def locate_listing(listing: Listing, zip_code: str | None, geocoder: Geocoder) -> tuple[str, Place] | None:
+    """Find one listing: the first query answered with a building, else the first answered coarsely, else None.
+
+    A street address with a direction ("888 N Logan St") that is not answered with a building is asked for again
+    without it, as many maps leave the direction out; that answer counts only when it is a building in the
+    listing's ZIP code. The ZIP code and the town are only asked for when no better query was answered at all.
+    """
+    zip_code = url_address(listing.url)[1] or zip_code
+    coarse = None
+    for query, rough in geocode_queries(listing, zip_code):
+        if rough and coarse:
+            break
+        place = geocoder.locate(query)
+        if not rough and zip_code and not (place and not place[2]):
+            plain = DIRECTED_STREET_PATTERN.sub(r'\1 ', query)
+            other = geocoder.locate(plain) if plain != query else None
+            if other and not other[2] and other[3] == zip_code:
+                place = other
+        if place and not rough and not place[2]:
+            return query, place
+        if place and not coarse:
+            coarse = (f'ZIP {query}' if ZIP_PATTERN.fullmatch(query) else query, (place[0], place[1], True, place[3]))
+    return coarse
+
+def parse_rent_bands(raw: str) -> tuple[int, ...]:
+    """Parse the --rent-bands value: the upper rents of the colour bands, e.g. "1500,1700,1800"."""
+    try:
+        bands = sorted({int(part) for part in raw.split(',') if part.strip()})
+    except ValueError:
+        raise ValueError(f'rent bands must be whole numbers separated by commas, got {raw!r}') from None
+    if not 1 <= len(bands) < len(RENT_BAND_COLORS) or bands[0] <= 0:
+        raise ValueError(f'give 1 to {len(RENT_BAND_COLORS) - 1} rent bands above 0, got {raw!r}')
+    return tuple(bands)
+
+def derive_rent_bands(rents: list[int]) -> tuple[int, ...]:
+    """Pick up to three band limits at the quartiles of the rents, rounded to RENT_BAND_STEP; none without rents."""
+    ordered = sorted(rents)
+    if not ordered:
+        return ()
+    quartiles = (ordered[(len(ordered) - 1) * part // 4] for part in (1, 2, 3))
+    bands = sorted({max(RENT_BAND_STEP, round(rent / RENT_BAND_STEP) * RENT_BAND_STEP) for rent in quartiles})
+    return tuple(band for band in bands if band < ordered[-1]) or (bands[0],)
+
+def _fit(extra: Any) -> dict[str, Any]:
+    """Keep the parts of a filtered listing's optional "fit" object that the map uses; anything else is dropped."""
+    fit = _dict(_dict(extra).get('fit'))
+    zip_code = fit.get('zip') if isinstance(fit.get('zip'), str) and ZIP_PATTERN.fullmatch(fit['zip']) else None
+    flags = [flag for flag in fit['flags'] if isinstance(flag, str)] if isinstance(fit.get('flags'), list) else []
+    return {'area': _string(fit.get('area')), 'zip': zip_code, 'flags': flags}
+
+def _place(raw: Any) -> dict[str, Any] | None:
+    """Keep a valid stored map position (lat, lon, approximate, label) of a listing; None when there is none."""
+    place = _dict(raw)
+    latitude, longitude = _coordinate(place.get('lat'), 90), _coordinate(place.get('lon'), 180)
+    if latitude is None or longitude is None:
+        return None
+    return {
+        'lat': latitude, 'lon': longitude, 'approximate': place.get('approximate') is True,
+        'label': _string(place.get('label')) or '',
+    }
+
+def load_listing_file(path: str, kind: str = 'json') -> tuple[str | None, list[Listing], list[dict[str, Any]]]:
+    """Read a listing file: its city, its listings and what each listing holds besides its fields.
+
+    `kind` is "json" for a file written by --format json (or exported from a map page) and "map" for a page
+    written by --format map, whose embedded data is read. Keys the script does not know are ignored, so a file
+    that was filtered or annotated by hand still loads.
+    """
+    try:
+        content = Path(path).read_text(encoding='utf-8')
+        if kind == 'map':
+            embedded = MAP_DATA_PATTERN.search(content)
+            if not embedded:
+                raise MapError(f'{path} holds no map data; expected a page written by --format map')
+            content = embedded.group(1)
+        payload = json.loads(content)
+    except (OSError, ValueError, RecursionError) as err:
+        raise MapError(f'cannot read the listings in {path} ({type(err).__name__}: {err})') from err
+    items = _dict(payload).get('listings')
+    if not isinstance(items, list):
+        raise MapError(f'{path} holds no "listings" list; expected a file written by --format json or map')
+    if kind == 'map':
+        places = {
+            index: {**pin, 'label': pin.get('place')}
+            for pin in _dicts(payload.get('pins')) for index in pin.get('listings') or ()
+        }
+        items = [
+            {**item, 'fit': {'area': item.get('area'), 'flags': item.get('flags')}, 'place': places.get(index)}
+            if isinstance(item, dict) else item
+            for index, item in enumerate(items)
+        ]
+    listings = []
+    for number, item in enumerate(items, start=1):
+        try:
+            listings.append(listing_from_dict(item))
+        except ValueError as err:
+            raise MapError(f'{path}: listing {number} is not usable ({err})') from err
+    return _string(payload.get('city')), listings, items
+
+def _newest_review(*reviews: dict[str, Any] | None) -> dict[str, Any] | None:
+    known = [review for review in reviews if review]
+    return max(known, key=lambda review: review['updated'], default=None)
+
+def build_map(
+        listings: list[Listing], extras: list[dict[str, Any]], geocoder: Geocoder, bands: tuple[int, ...] | None,
+        city: str | None = None, reviews: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Geocode the listings and return the data of the map page: listings, one pin per position, rent bands.
+
+    `extras` holds the raw form of each listing, or is empty; a position stored there is used as it is. `reviews`
+    holds the stored reviews by listing key; the newer of it and the review in `extras` is shown. Listings that
+    share a position share a pin; a listing no place was found for is listed under "unmapped".
+    """
+    records: list[dict[str, Any]] = []
+    pins: dict[tuple[float, float, bool], dict[str, Any]] = {}
+    unmapped: list[int] = []
+    try:
+        for index, listing in enumerate(listings):
+            extra = _dict(extras[index]) if extras else {}
+            fit = _fit(extra)
+            body = listing.body or ''
+            records.append({
+                **{key: value for key, value in asdict(listing).items() if key != 'body'},
+                'body': body[:MAP_BODY_CHARACTERS],
+                'area': fit['area'],
+                'flags': fit['flags'],
+                'key': listing.key,
+                'review': _newest_review(_review(extra.get('review')), (reviews or {}).get(listing.key)),
+            })
+            place = _place(extra.get('place'))
+            if place:
+                found = (place['label'], (place['lat'], place['lon'], place['approximate'], None))
+            else:
+                found = locate_listing(listing, fit['zip'], geocoder)
+            if not found:
+                unmapped.append(index)
+                continue
+            name, (latitude, longitude, rough, _) = found
+            spot = (round(latitude, 6), round(longitude, 6), rough)
+            pin = pins.setdefault(spot, {
+                'lat': spot[0], 'lon': spot[1], 'approximate': rough, 'place': name, 'listings': [],
+            })
+            pin['listings'].append(index)
+    finally:
+        geocoder.save()
+    if bands is None:
+        bands = derive_rent_bands([listing.rent for listing in listings if listing.rent is not None])
+    return {
+        'city': city,
+        'created': _timestamp(),
+        'bands': [{'max': limit, 'color': RENT_BAND_COLORS[rank]} for rank, limit in enumerate(bands)],
+        'aboveColor': RENT_BAND_COLORS[len(bands)],
+        'live': False,
+        'area': None,
+        'listings': records,
+        'pins': list(pins.values()),
+        'unmapped': unmapped,
+    }
+
+def map_counts(data: dict[str, Any]) -> tuple[int, int, int]:
+    """Count the listings of a map that are placed exactly, placed approximately and not placed."""
+    rough = sum(len(pin['listings']) for pin in data['pins'] if pin['approximate'])
+    return len(data['listings']) - rough - len(data['unmapped']), rough, len(data['unmapped'])
+
+def render_map_page(data: dict[str, Any]) -> str:
+    """Fill the map page template with the map data; the result is one standalone HTML file."""
+    nonce = secrets.token_urlsafe(16)
+    try:
+        template = MAP_PAGE.read_text(encoding='utf-8')
+    except (OSError, UnicodeDecodeError) as err:
+        raise MapError(f'cannot read the map page {MAP_PAGE} ({err})') from err
+    return (
+        template.replace('__POLICY__', MAP_CONTENT_POLICY.format(nonce=nonce))
+        .replace('__NONCE__', nonce)
+        .replace('__DATA__', json.dumps(data).replace('<', '\\u003c'))
+    )
+
+def format_map(
+        listings: list[Listing], extras: list[dict[str, Any]], bands: tuple[int, ...] | None, city: str | None,
+        *, live: bool = False, area: tuple[Point, ...] = (),
+) -> str:
+    """Render listings as the map page and report on stderr how many of them could be placed.
+
+    `live` marks a page that show_map serves: only there can the page store reviews and save listings. `area` is
+    the search area: the page opens with it as its drawn area, so only the listings inside are shown.
+    """
+    try:
+        reviews = load_reviews()
+    except StoreError as err:
+        print(f'stored reviews are not shown: {err}', file=sys.stderr)
+        reviews = {}
+    data = build_map(listings, extras, Geocoder(), bands, city, reviews)
+    data['live'] = live
+    data['area'] = [list(point) for point in area] or None
+    exact, rough, missing = map_counts(data)
+    print(
+        f'mapped {exact} listing(s) exactly and {rough} approximately on {len(data["pins"])} pin(s); '
+        f'{missing} not mapped',
+        file=sys.stderr,
+    )
+    return render_map_page(data)
+
+def _map_handler(token: str, page: bytes, listings: dict[str, Listing]) -> type[BaseHTTPRequestHandler]:
+    """Build the request handler of the served map page, under a secret path.
+
+    It serves the page, stores the review of one of `listings` (POST review), saves some of them (POST save) and
+    tells what was reviewed and saved since it started (GET state), so that a reloaded page shows it.
+    """
+    changed: dict[str, dict[str, Any]] = {'reviews': {}, 'saved': {}}
+
+    class Handler(BaseHTTPRequestHandler):
+        timeout = 10
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+        def _reply(self, status: int, body: bytes, content_type: str = 'application/json') -> None:
+            self.send_response(status)
+            self.send_header('Content-Type', content_type)
+            self.send_header('Content-Length', str(len(body)))
+            self.send_header('X-Content-Type-Options', 'nosniff')
+            self.send_header('Cache-Control', 'no-store')
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _reply_json(self, status: int, payload: dict[str, Any]) -> None:
+            self._reply(status, json.dumps(payload).encode('utf-8'))
+
+        def _posted(self) -> dict[str, Any]:
+            length = _numeric(self.headers.get('Content-Length'))
+            if length is None or length > DRAW_MAX_BODY_BYTES:
+                raise ValueError('request has no size or is too large')
+            try:
+                return _dict(json.loads(self.rfile.read(int(length))))
+            except RecursionError:
+                raise ValueError('request is nested too deeply') from None
+
+        def _review(self, posted: dict[str, Any]) -> dict[str, Any]:
+            if posted.get('key') not in listings:
+                raise ValueError('no such listing on this map')
+            changed['reviews'][posted['key']] = save_review(posted['key'], posted)
+            return {'review': changed['reviews'][posted['key']]}
+
+        def _save(self, posted: dict[str, Any]) -> dict[str, Any]:
+            keys = posted.get('keys')
+            if not isinstance(keys, list) or not keys or not all(key in listings for key in keys):
+                raise ValueError('no such listing on this map')
+            selected = [listings[key] for key in dict.fromkeys(keys)]
+            save_listings(selected)
+            changed['saved'].update({listing.key: listing.saved_at for listing in selected})
+            return {'saved': {listing.key: listing.saved_at for listing in selected}}
+
+        def do_GET(self) -> None:
+            if self.path == f'/{token}/':
+                self._reply(200, page, 'text/html; charset=utf-8')
+            elif self.path == f'/{token}/state':
+                self._reply_json(200, changed)
+            else:
+                self._reply_json(404, {'error': 'not found'})
+
+        def do_POST(self) -> None:
+            actions = {f'/{token}/review': self._review, f'/{token}/save': self._save}
+            if self.path not in actions:
+                self._reply_json(404, {'error': 'not found'})
+                return
+            try:
+                self._reply_json(200, actions[self.path](self._posted()))
+            except ValueError as err:
+                self._reply_json(400, {'error': str(err)})
+            except StoreError as err:
+                self._reply_json(500, {'error': str(err)})
+
+    return Handler
+
+def wait_for_interrupt() -> None:
+    """Block until the user presses Ctrl+C."""
+    try:
+        threading.Event().wait()
+    except KeyboardInterrupt:
+        pass
+
+def show_map(page: str, listings: list[Listing]) -> None:
+    """Serve the map page on a loopback port and open it in the browser, until the user presses Ctrl+C.
+
+    The page is served, not opened as a file, because the tile server refuses requests without a Referer. While
+    it is served, the page stores reviews of `listings` and saves listings through this server.
+    """
+    token = secrets.token_urlsafe(16)
+    by_key = {listing.key: listing for listing in listings}
+    try:
+        server = ThreadingHTTPServer(('127.0.0.1', 0), _map_handler(token, page.encode('utf-8'), by_key))
+    except OSError as err:
+        raise MapError(f'cannot serve the map page ({err}); write it to a file with --output FILE') from err
+    url = f'http://127.0.0.1:{server.server_address[1]}/{token}/'
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        print(f'showing the map at {url} (press Ctrl+C to stop; --output FILE writes it instead)', file=sys.stderr)
+        if not open_browser(url):
+            print('no browser could be started; open that address by hand', file=sys.stderr)
+        wait_for_interrupt()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+def write_output(text: str, path: str | None) -> None:
+    """Print the output, or write it to the --output file ("-" also prints)."""
+    if path is None or path == '-':
+        print(text)
+        return
+    try:
+        Path(path).write_text(f'{text}\n', encoding='utf-8')
+    except OSError as err:
+        raise MapError(f'cannot write {path} ({err})') from err
+    print(f'wrote {path}', file=sys.stderr)
 
 def _or_dash(value: Any) -> str:
     return '-' if value is None else str(value)
-
 
 def format_table(listings: list[Listing], *, with_body: bool = False) -> str:
     if not listings:
@@ -1733,7 +2223,6 @@ def format_table(listings: list[Listing], *, with_body: bool = False) -> str:
     ]
     return '\n'.join([table, *bodies])
 
-
 def format_sources(output_format: str) -> str:
     """Describe every available source as a table or as JSON."""
     sources = [
@@ -1755,7 +2244,6 @@ def format_sources(output_format: str) -> str:
     widths = [max(len(row[col]) for row in rows) for col in range(len(rows[0]) - 1)]
     return '\n'.join('  '.join([*map(str.ljust, row, widths), row[-1]]) for row in rows)
 
-
 def format_areas(areas: dict[str, tuple[Point, ...]], output_format: str) -> str:
     """Describe the saved search areas as a table (name, corner count, bounding box) or as JSON (name, points)."""
     if output_format == 'json':
@@ -1769,32 +2257,41 @@ def format_areas(areas: dict[str, tuple[Point, ...]], output_format: str) -> str
     widths = [max(len(row[col]) for row in rows) for col in range(len(rows[0]))]
     return '\n'.join('  '.join(map(str.ljust, row, widths)).rstrip() for row in rows)
 
+def _kept_extras(extra: dict[str, Any]) -> dict[str, Any]:
+    """The parts of a listing read from a file that JSON output passes on: its fit, review and map position."""
+    kept = {'fit': extra.get('fit') or None, 'review': _review(extra.get('review')), 'place': _place(extra.get('place'))}
+    return {key: value for key, value in kept.items() if isinstance(value, dict)}
 
-def format_json(city: str | None, listings: list[Listing], *, page: int | None = None, more: bool = False) -> str:
-    """Render listings as JSON; `city` and the paging keys are omitted for the saved list, which is no search."""
+def format_json(
+        city: str | None, listings: list[Listing], *, page: int | None = None, more: bool = False,
+        extras: list[dict[str, Any]] | None = None,
+) -> str:
+    """Render listings as JSON; `city` and the paging keys are omitted for the saved list, which is no search.
+
+    `extras` holds, per listing, what its source file held besides the listing fields; see _kept_extras.
+    """
+    records = [asdict(listing) for listing in listings]
+    for record, extra in zip(records, extras or ()):
+        record.update(_kept_extras(_dict(extra)))
     payload = {
         **({'city': city} if city is not None else {}),
         **({'page': page, 'next_page': page + 1 if more else None} if page is not None else {}),
         'count': len(listings),
-        'listings': [asdict(listing) for listing in listings],
+        'listings': records,
     }
     return json.dumps(payload, indent=2)
-
 
 class ConfigError(Exception):
     pass
 
-
 def config_path() -> str:
     return os.path.expanduser(os.path.join('~', *CONFIG_FILE_PARTS))
-
 
 def _unquote(value: str) -> str:
     value = value.strip()
     if len(value) >= 2 and value[0] == value[-1] and value[0] in '"\'':
         return value[1:-1].strip()
     return value
-
 
 def _parse_config_value(key: str, raw: str) -> Any:
     if key in CONFIG_BOOLEAN_KEYS:
@@ -1829,7 +2326,6 @@ def _parse_config_value(key: str, raw: str) -> Any:
         raise ConfigError(f'{key} must be a non-negative number, got {raw!r}')
     return number
 
-
 def load_config(path: str) -> dict[str, Any]:
     if not os.path.exists(path):
         return {}
@@ -1861,16 +2357,13 @@ def load_config(path: str) -> dict[str, Any]:
         raise ConfigError(f'{path}: {err}') from None
     return values
 
-
 def _crossed(low: float | None, high: float | None) -> bool:
     """True when both bounds are given and the minimum exceeds the maximum."""
     return low is not None and high is not None and low > high
 
-
 def _merge_lists(groups: list[list[str]] | None) -> list[str] | None:
     """Flatten the values of a repeatable list option, dropping duplicates and keeping order."""
     return None if groups is None else list(dict.fromkeys(name for group in groups for name in group))
-
 
 def apply_config(args: argparse.Namespace, config: dict[str, Any], path: str = '') -> None:
     args.source = _merge_lists(args.source)
@@ -1907,7 +2400,6 @@ def apply_config(args: argparse.Namespace, config: dict[str, Any], path: str = '
     if args.property_type is None:
         args.property_type = []
 
-
 def _parsed_argument(parse: Any) -> Any:
     def convert(raw: str) -> Any:
         try:
@@ -1917,7 +2409,6 @@ def _parsed_argument(parse: Any) -> Any:
 
     return convert
 
-
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog='find_housing.py',
@@ -1926,10 +2417,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         '--source',
         action='append',
-        type=_parsed_argument(parse_sources),
-        metavar='SOURCE[,SOURCE...]',
-        help=f'source to search: {", ".join((*SOURCE_CHOICES, ALL_SOURCES))}; repeat the option or separate names '
-             f'with commas to search several, in the order given (default: {DEFAULT_SOURCES[0]})',
+        type=_parsed_argument(parse_source),
+        metavar='SOURCE',
+        help=f'where the listings come from; repeat the option to combine several, in the order given (default: '
+             f'{DEFAULT_SOURCES[0]}). A site to search: {", ".join((*SOURCE_CHOICES, ALL_SOURCES))} (also '
+             f's:NAME). A file of listings: json:FILE (also j:FILE, or a bare path ending in .json), written by '
+             f'--format json or exported from a map page; map:FILE (also m:FILE, or a bare path ending in .html), '
+             f'written by --format map. Listings from files pass the same rent, bedroom, bathroom, size, property '
+             f'type and --query filters; a listing found twice is kept once. With file sources only, no --city is '
+             f'needed and nothing is fetched',
     )
     parser.add_argument('--city', help='city name, e.g. "san francisco" (required unless set in the config file)')
     parser.add_argument(
@@ -1984,7 +2480,27 @@ def build_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         help='include each listing body (Craigslist: one request per listing); --no-details overrides the config file',
     )
-    parser.add_argument('--format', choices=FORMAT_CHOICES, help='output format (default: table)')
+    parser.add_argument(
+        '--format',
+        choices=FORMAT_CHOICES,
+        help='output format (default: table); map builds one HTML page that shows the listings as pins on a map, '
+             'after looking their addresses up at nominatim.openstreetmap.org (one request per second, answers are '
+             'cached), then serves it on a loopback port and opens it in the browser until Ctrl+C; with --output '
+             'the page is written instead',
+    )
+    parser.add_argument(
+        '--output',
+        metavar='FILE',
+        help='write what any action prints (results, --list-saved, --list-sources, --list-areas, --check-args) to '
+             'FILE instead of standard output; "-" is standard output',
+    )
+    parser.add_argument(
+        '--rent-bands',
+        type=_parsed_argument(parse_rent_bands),
+        metavar='RENT[,RENT...]',
+        help=f'upper rents of the pin colors of --format map, e.g. "1500,1700,1800" (1 to '
+             f'{len(RENT_BAND_COLORS) - 1} values; default: the quartiles of the rents shown)',
+    )
     parser.add_argument(
         '--headed',
         action=argparse.BooleanOptionalAction,
@@ -2040,24 +2556,30 @@ def build_parser() -> argparse.ArgumentParser:
     )
     return parser
 
-
 def validate_modes(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
     args.watch = args.watch or args.new_only
     if args.draw is not None and args.area is not None:
         parser.error('--draw cannot be combined with --area (--draw NAME redraws the saved area NAME)')
     if (args.list_saved or args.unsave) and (args.save or args.watch or args.draw is not None):
         parser.error('--list-saved and --unsave cannot be combined with --save, --watch, --new-only or --draw')
+    files = len(args.source) - len(site_sources(args.source))
+    if files and args.watch:
+        parser.error('--watch and --new-only need site sources only (json: and map: files are not watched)')
+    if files == len(args.source) and args.draw is not None:
+        parser.error('--draw needs a site source to search (for the listings of a file, use --area or the Draw tool of the map)')
+    if args.rent_bands is not None and args.format != 'map':
+        parser.error('--rent-bands needs --format map')
     if args.save and args.watch:
         parser.error('--save cannot be combined with --watch or --new-only (they renumber the results)')
 
-
 def validate_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
-    if args.city is None:
-        parser.error(f'--city is required (or set city in [{CONFIG_SECTION}] of {config_path()})')
-    if not args.city.strip():
-        parser.error('--city must not be empty')
-    if not craigslist_subdomain(args.city):
-        parser.error('--city must contain at least one letter or digit')
+    if site_sources(args.source) or args.city is not None:
+        if args.city is None:
+            parser.error(f'--city is required (or set city in [{CONFIG_SECTION}] of {config_path()})')
+        if not args.city.strip():
+            parser.error('--city must not be empty')
+        if not craigslist_subdomain(args.city):
+            parser.error('--city must contain at least one letter or digit')
     for key in (*(key for pair in RANGE_KEYS for key in pair), 'cache_ttl', 'limit'):
         value = getattr(args, key)
         if value is not None and not 0 <= value < math.inf:
@@ -2069,7 +2591,6 @@ def validate_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> 
     for low, high in RANGE_KEYS:
         if _crossed(getattr(args, low), getattr(args, high)):
             parser.error(f'--{low.replace("_", "-")} must not exceed --{high.replace("_", "-")}')
-
 
 def reexec_with_uv(argv: list[str]) -> int:
     if os.environ.get(UV_REEXEC_ENV):
@@ -2086,6 +2607,51 @@ def reexec_with_uv(argv: list[str]) -> int:
         print('error: could not resolve aiohttp and beautifulsoup4 via uv run (uv exited 2)', file=sys.stderr)
     return 0 if completed.returncode == 0 else 1
 
+def gather_listings(args: argparse.Namespace) -> tuple[str | None, list[Listing], dict[int, dict[str, Any]]]:
+    """Collect the listings of every source, in the order the sources were given.
+
+    The sites are searched together, where the first of them stands. The listings of a file pass the search
+    filters; with a file among the sources, a listing found twice is kept once, the first time it appears.
+    A search area drops the listings of a file whose stored position lies outside it, except for the map format:
+    the map page gets the area as a filter that can be removed there.
+    Returns the city, the listings and, by id() of a listing from a file, what the file held about it.
+    """
+    criteria = SearchCriteria.from_args(args)
+    sites = site_sources(args.source)
+    city, listings, extras, searched = args.city, [], {}, False
+    inside, unplaced = criteria.area if args.format != 'map' else (), 0
+    for source in args.source:
+        kind, _, path = source.partition(':')
+        if not path:
+            if not searched:
+                searched = True
+                listings.extend(asyncio.run(run_search(args)))
+            continue
+        file_city, found, items = load_listing_file(path, kind)
+        city = city or file_city
+        for listing, item in zip(found, items):
+            if not (matches_criteria(listing, criteria) and _matches_query(listing, criteria.query)):
+                continue
+            place = _place(_dict(item).get('place')) if inside else None
+            if place and not area_contains(inside, place['lat'], place['lon']):
+                continue
+            unplaced += bool(inside) and place is None
+            listings.append(listing)
+            extras[id(listing)] = _dict(item)
+    if unplaced:
+        print(
+            f'{unplaced} listing(s) from files have no stored position and are not limited by the search area '
+            f'(--format map places them)',
+            file=sys.stderr,
+        )
+    if len(sites) == len(args.source):
+        return city, listings, extras
+    unique: dict[str, Listing] = {}
+    for listing in listings:
+        first = unique.setdefault(listing.key, listing)
+        if first is not listing and id(first) not in extras and id(listing) in extras:
+            extras[id(first)] = extras[id(listing)]
+    return city, list(unique.values()), extras
 
 def main(argv: list[str] | None = None) -> int:
     forwarded = sys.argv[1:] if argv is None else list(argv)
@@ -2096,48 +2662,61 @@ def main(argv: list[str] | None = None) -> int:
         apply_config(args, config, config_path())
     except ConfigError as err:
         parser.error(str(err))
-    if args.list_sources:
-        print(format_sources(args.format))
-        return 0
-    if args.list_areas:
-        try:
-            print(format_areas(load_areas(), args.format))
-        except StoreError as err:
-            print(f'error: {err}', file=sys.stderr)
-            return 1
-        return 0
+    try:
+        if args.list_sources:
+            write_output(format_sources(args.format), args.output)
+            return 0
+        if args.list_areas:
+            write_output(format_areas(load_areas(), args.format), args.output)
+            return 0
+    except (StoreError, MapError) as err:
+        print(f'error: {err}', file=sys.stderr)
+        return 1
     validate_modes(parser, args)
     stored = bool(args.list_saved or args.unsave)
     if not stored:
         validate_args(parser, args)
 
     if args.check_args:
-        print(json.dumps(vars(args), indent=2))
+        try:
+            write_output(json.dumps(vars(args), indent=2), args.output)
+        except MapError as err:
+            print(f'error: {err}', file=sys.stderr)
+            return 1
         return 0
 
-    if aiohttp is None and not stored:
+    if aiohttp is None and not stored and site_sources(args.source):
         return reexec_with_uv(forwarded)
 
+    city, extras, more = args.city, [], False
     try:
         if stored:
-            listings, more = run_saved_command(args), False
+            city, listings = None, run_saved_command(args)
         else:
             check_stores(args)
             args.area = select_area(args)
-            listings, more = select_page(args, asyncio.run(run_search(args)))
+            city, listings, held = gather_listings(args)
+            listings, more = select_page(args, listings)
             listings = apply_stores(args, listings)
-    except (FetchError, StoreError, DrawError) as err:
+            extras = [held.get(id(listing), {}) for listing in listings] if held else []
+        serve = args.format == 'map' and args.output is None
+        if args.format == 'map':
+            area = args.area if isinstance(args.area, tuple) else ()
+            output = format_map(listings, extras, args.rent_bands, city, live=serve, area=area)
+        elif args.format == 'json':
+            output = format_json(city, listings, page=None if stored else args.page, more=more, extras=extras)
+        else:
+            output = format_table(listings, with_body=args.details)
+        if more and args.format != 'json':
+            print(f'more results follow: repeat the search with --page {args.page + 1}', file=sys.stderr)
+        if serve:
+            show_map(output, listings)
+        else:
+            write_output(output, args.output)
+    except (FetchError, StoreError, DrawError, MapError) as err:
         print(f'error: {err}', file=sys.stderr)
         return 1
-
-    if args.format == 'json':
-        print(format_json(None, listings) if stored else format_json(args.city, listings, page=args.page, more=more))
-    else:
-        print(format_table(listings, with_body=args.details))
-        if not stored and more:
-            print(f'more results follow: repeat the search with --page {args.page + 1}', file=sys.stderr)
     return 0
-
 
 if __name__ == '__main__':
     sys.exit(main())
