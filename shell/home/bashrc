@@ -1,9 +1,7 @@
 # shellcheck shell=bash
 
 #===============================================================================
-# User Bash Config
-# ----------------
-#
+# User Bash Shell Config
 #===============================================================================
 
 # Return if not running interactive shell

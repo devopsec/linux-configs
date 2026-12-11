@@ -1,9 +1,11 @@
 # shellcheck shell=sh
+#
 # Ref: https://github.com/koalaman/shellcheck/blob/master/shellcheck.1.md#directives
 # Sourced paths resolve from this file's directory: $HOME once installed, shell/home in the
 # linux-configs repo, where the files have no leading dot. `shellcheck -x` follows them.
 # external-sources=true is only accepted in a .shellcheckrc.
 # shellcheck source-path=SCRIPTDIR/.config source-path=SCRIPTDIR/config
+#
 
 #=============================================================================================
 # User-Global Profile Config
@@ -36,7 +38,7 @@
 # --------------------------------------------------------------------------------------------
 # (1)   $BASH_ENV                                 Points to file path if env var is set
 #=============================================================================================
-
+#
 #=============================================================================================
 # Shell Config Load Order                                                                (zsh)
 #=============================================================================================
@@ -64,7 +66,7 @@
 # (1)   /etc/zshenv                               Imported directly
 # (2)   ~/.zshenv                                 Imported directly
 #=============================================================================================
-
+#
 #=============================================================================================
 # Shell Config Load Order                                                                (ksh)
 #=============================================================================================
@@ -84,10 +86,11 @@
 # (1)   $ENV                                       Not read (unless ksh -i invoked)
 #=============================================================================================
 
-# No interactive-only guard: graphical logins source this file from a non-interactive
-# login shell (COSMIC's start-cosmic runs `$SHELL -l -c ...`), so the session environment
-# must be set up here regardless of $-. Interactive-only settings belong in the rc files,
-# which keep their own guards.
+# NOTE: No interactive-only guard
+#       graphical logins source this file from a non-interactive login shell
+#       for example, COSMIC's start-cosmic runs `$SHELL -l -c ...`
+#       therefore, the session environment must be set up here regardless of $-
+#       Interactive-only settings belong in the rc files, which keep their own guards.
 
 #=============================================================================================
 # Script Helper Functions
@@ -101,8 +104,12 @@
 # terminal.
 __shell_path_warn() {
     case $1 in
-        *[![:print:]]*) set -- '<has non-printable characters>' "$2" ;;
-        *) set -- "'$1'" "$2" ;;
+    *[![:print:]]*)
+        set -- '<has non-printable characters>' "$2"
+        ;;
+    *)
+        set -- "'$1'" "$2"
+        ;;
     esac
     printf 'profile: skipping PATH entry %s: %s\n' "$1" "$2" >&2
 }
@@ -110,29 +117,48 @@ __shell_path_warn() {
 # Succeed when "$1" can be a PATH entry: absolute and free of ":".
 __shell_path_valid() {
     case ${1-} in
-        '') __shell_path_warn '' 'empty' ;;
-        *:*) __shell_path_warn "$1" 'contains ":"' ;;
-        /*) return 0 ;;
-        *) __shell_path_warn "$1" 'not an absolute path' ;;
+    '')
+        __shell_path_warn '' 'empty'
+        ;;
+    *:*)
+        __shell_path_warn "$1" 'contains ":"'
+        ;;
+    /*)
+        return 0
+        ;;
+    *)
+        __shell_path_warn "$1" 'not an absolute path'
+        ;;
     esac
+
     return 1
 }
 
 # Drop every PATH entry that is not an absolute path, with a warning for each.
 __shell_path_clean() {
     case ":${PATH-}:" in
-        *:[!/]*) ;;
-        *) return 0 ;;
+    *:[!/]*)
+        ;;
+    *)
+        return 0
+        ;;
     esac
+
     __shell_path_rest="${PATH-}:"
     __shell_path_new=
     while [ -n "$__shell_path_rest" ]; do
         __shell_path_dir=${__shell_path_rest%%:*}
         __shell_path_rest=${__shell_path_rest#*:}
         case $__shell_path_dir in
-            /*) __shell_path_new=${__shell_path_new:+$__shell_path_new:}$__shell_path_dir ;;
-            '') __shell_path_warn '' 'empty' ;;
-            *) __shell_path_warn "$__shell_path_dir" 'not an absolute path' ;;
+        /*)
+            __shell_path_new=${__shell_path_new:+$__shell_path_new:}$__shell_path_dir
+            ;;
+        '')
+            __shell_path_warn '' 'empty'
+            ;;
+        *)
+            __shell_path_warn "$__shell_path_dir" 'not an absolute path'
+            ;;
         esac
     done
     PATH=$__shell_path_new
@@ -145,9 +171,15 @@ __shell_path_remove() {
     __shell_path_new=":${PATH-}:"
     while :; do
         case $__shell_path_new in
-            *":$1:"*) __shell_path_new=${__shell_path_new%%":$1:"*}:${__shell_path_new#*":$1:"} ;;
-            *":$1/:"*) __shell_path_new=${__shell_path_new%%":$1/:"*}:${__shell_path_new#*":$1/:"} ;;
-            *) break ;;
+        *":$1:"*)
+            __shell_path_new=${__shell_path_new%%":$1:"*}:${__shell_path_new#*":$1:"}
+            ;;
+        *":$1/:"*)
+            __shell_path_new=${__shell_path_new%%":$1/:"*}:${__shell_path_new#*":$1/:"}
+            ;;
+        *)
+            break
+            ;;
         esac
     done
     __shell_path_new=${__shell_path_new#:}
@@ -158,10 +190,14 @@ __shell_path_remove() {
 # Put "$1" first in PATH, moving it there if it is already present.
 __shell_path_prepend() {
     __shell_path_valid "${1-}" || return
+
     set -- "${1%"${1##*[!/]}"}"
     set -- "${1:-/}"
+
     case ":${PATH-}:" in
-        *":$1:"* | *":$1/:"*) __shell_path_remove "$1" ;;
+    *":$1:"* | *":$1/:"*)
+        __shell_path_remove "$1"
+        ;;
     esac
     PATH=$1${PATH:+:$PATH}
 }
@@ -171,11 +207,16 @@ __shell_path_prepend() {
 # shellcheck disable=SC2329
 __shell_path_append() {
     __shell_path_valid "${1-}" || return
+
     set -- "${1%"${1##*[!/]}"}"
     set -- "${1:-/}"
+
     case ":${PATH-}:" in
-        *":$1:"* | *":$1/:"*) ;;
-        *) PATH=${PATH:+$PATH:}$1 ;;
+    *":$1:"* | *":$1/:"*)
+        ;;
+    *)
+        PATH=${PATH:+$PATH:}$1
+        ;;
     esac
 }
 
@@ -407,7 +448,7 @@ fi
 # Rust Development Tools
 #=============================================================================================
 
-#if [ -d "$HOME/.cargo" ]; then
+# if [ -d "$HOME/.cargo" ]; then
 #    __shell_path_prepend "$HOME/.cargo/bin"
 #fi
 
