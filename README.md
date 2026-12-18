@@ -11,6 +11,7 @@ Personal Linux configuration files and tooling.
 | [`vim/`](vim/)                       | Vim configs (`vim`, `vimpager`) and their installer and tests                       |
 | [`scm-auth/`](scm-auth/)             | Keyring-backed SCM auth: single SSH agent, git credential chain, helpers and tests  |
 | [`shell/`](shell/)                   | Login profile, XDG `environment.d` file, bash/ksh/zsh rc files, installer and tests |
+| [`python/`](python/)                 | uv config keeping uv on mise interpreters, installer and tests                      |
 | [`installer-libs/`](installer-libs/) | Shared installer library used by all families                                       |
 | [`junie-cli/`](junie-cli/)           | Junie CLI home (`~/.junie`): agent guidelines, skills, commands, tooling            |
 | [`claude-code/`](claude-code/)       | Claude Code home (`~/.claude`): non-sensitive settings, theme, MCP servers          |
@@ -300,6 +301,12 @@ have no leading dot (Claude Code's sandbox protects dot-named shell files); the 
   the XDG values with the systemd environment generator, and runs the PATH helper tests. It needs dash and bash, and uses ksh, shellcheck and the generator when installed. The profile's `source-path`
   directives resolve both in the repo (`config/`) and once installed (`.config/`).
 
+## Python (uv + mise)
+
+`./install.sh python` (or `python/install.sh`) installs `~/.config/uv/uv.toml` for the current user. It sets `python-downloads = "never"` and `python-preference = "only-system"`, so uv never downloads an interpreter and only uses the ones on `PATH`, which come from mise (`python` in `~/.config/mise/config.toml`). The other settings (exact bounds, the 3-day `exclude-newer` cooldown, binary-only pip installs) are kept. An existing file is replaced in place after a backup to `~/.var/backups/python/<timestamp>/`, and an identical file is left alone. The family installs only in user scope (`-cm local`); `-cc` removes nothing.
+
+The installer warns when `mise` or `uv` is missing from `PATH`. Check the result with `uv python find`, which should print a path under `~/.local/share/mise/installs/python/`. uv still accepts `/usr/bin` interpreters when mise is not on `PATH` (cron, IDEs, non-interactive shells), so keep mise ahead of `/usr/bin`. A project that must never use a system Python can set `UV_PYTHON` to a mise interpreter in the `[env]` section of its `mise.toml`.
+
 ## Post-Install Shell Configuration
 
 The [`shell`](#shell-profile) family's `~/.profile` already sets these (with `PAGER='nvimpager -a'`). Without it, add the following to
@@ -396,6 +403,7 @@ neovim/tests/startup.sh # nvim, nvimgit, nvimpager and the nvimpager runtime-loa
 vim/tests/startup.sh # vim
 shell/tests/install.sh # temp HOME + sudo stub; install, idempotency, in-place update/backups/modes, -cc, symlink and failed-check refusal
 shell/tests/check-profile.sh # profile + environment.d: syntax, shellcheck, strict dash/bash/ksh logins, systemd parity, PATH helper tests
+python/tests/install.sh # temp HOME + stub uv/mise/sudo; install, mode, idempotency, in-place update/backups, -cc, symlink refusal, uv parses the repo config
 ```
 
 ## Agent Configs

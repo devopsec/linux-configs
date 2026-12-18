@@ -21,6 +21,8 @@ source "$REPO_ROOT_DIR/neovim/install.sh"
 source "$REPO_ROOT_DIR/scm-auth/install.sh"
 # shellcheck source=shell/install.sh
 source "$REPO_ROOT_DIR/shell/install.sh"
+# shellcheck source=python/install.sh
+source "$REPO_ROOT_DIR/python/install.sh"
 
 setup_install "$@"
 

@@ -1,0 +1,16 @@
+#===========================================
+# global user config
+#===========================================
+
+# ref:  https://github.com/lirantal/pypi-security-best-practices#1-prefer-binary-only-installs
+# interpreters come from mise (`python` in ~/.config/mise/config.toml); uv never installs its own
+python-downloads = "never"
+python-preference = "only-system"
+add-bounds = "exact"
+trusted-publishing = "always"
+# do not install packages published until a 3 day cooldown period has elapsed
+# most supply chain attacks are discovered within the first hours or days after publication
+exclude-newer = "3 days"
+
+[pip]
+only-binary = [":all:"]
