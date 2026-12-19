@@ -516,6 +516,9 @@ unset -f __shell_path_warn
 # ksh sources $ENV itself in interactive shells, right after this file in login shells
 # zsh uses ~/.zprofile instead, thereforce omitted below
 
+# marks the session as profiled so bashrc/zshrc do not load this file again
+export SHELL_PROFILE_LOADED=1
+
 # the branch whose *_VERSION is set expands to 1 and matches
 # shellcheck disable=SC2194
 case 1 in

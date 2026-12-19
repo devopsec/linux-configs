@@ -267,10 +267,10 @@ have no leading dot (Claude Code's sandbox protects dot-named shell files); the 
 |----------------------------------------------------|--------------------------------------------|-----------------------------------------------------------------|
 | `shell/home/config/environment.d/60-xdg-dirs.conf` | `~/.config/environment.d/60-xdg-dirs.conf` | the systemd user manager at desktop login, and `~/.profile`     |
 | `shell/home/profile`                               | `~/.profile`                               | login shells: sh/dash, bash, ksh, and zsh through `~/.zprofile` |
-| `shell/home/bashrc`                                | `~/.bashrc`                                | interactive bash; `~/.profile` sources it in bash login shells  |
+| `shell/home/bashrc`                                | `~/.bashrc`                                | interactive bash; loads `~/.profile` if the session skipped it  |
 | `shell/home/kshrc`                                 | `~/.kshrc`                                 | interactive ksh, through the `ENV` that `~/.profile` sets       |
 | `shell/home/zprofile`                              | `~/.zprofile`                              | zsh login shells; it sources `~/.profile`                       |
-| `shell/home/zshrc`                                 | `~/.zshrc`                                 | interactive zsh                                                 |
+| `shell/home/zshrc`                                 | `~/.zshrc`                                 | interactive zsh; loads `~/.profile` if the session skipped it   |
 
 - **Install:** user scope only: `-cm local`, the default when not run as root. `-cm users` and `-cm global` skip the family, so no other
   home and nothing under `/etc` is touched. `shell/tests/check-profile.sh` must pass first; if it fails, or a target is a symlink or not a

@@ -21,6 +21,13 @@ if [[ -n "$INTELLIJ_ENVIRONMENT_READER" || "$TERMINAL_EMULATOR" == "JetBrains-Je
     return 0
 fi
 
+# Non-login shells (e.g. Ghostty) skip ~/.profile; load it once, it re-sources this file
+if [[ -z "${SHELL_PROFILE_LOADED-}" && -r "$HOME/.profile" ]]; then
+    # shellcheck source=/dev/null
+    . "$HOME/.profile"
+    return 0
+fi
+
 # If running in chroot env load stripped down ver of bashrc
 # Note: ischroot is an external dependency from debianutils pkg
 

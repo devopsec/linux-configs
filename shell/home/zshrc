@@ -4,6 +4,11 @@
 # User Z Shell Config
 #===============================================================================
 
+# Non-login shells (e.g. Ghostty) skip ~/.profile; load it once before anything reads PATH
+if [[ -z "${SHELL_PROFILE_LOADED-}" && -r "$HOME/.profile" ]]; then
+    . "$HOME/.profile"
+fi
+
 # ==============================================================================
 # 1. PATHS & FUNCTIONS (Must be loaded first)
 # ==============================================================================
