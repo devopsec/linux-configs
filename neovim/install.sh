@@ -155,7 +155,7 @@ function neovim_install_plugins() {
             }
             # headless nvim does not end its output with a newline
             echo
-            if grep -qE '^Error |Unmet requirements|E[0-9]+: ' "$nvim_log"; then
+            if grep -qE '^Error |Unmet requirements|E[0-9]+: |\] error: ' "$nvim_log"; then
                 echo "$(tag ERROR): '$nvim_app' reported errors during plugin install (log: $nvim_log)" >&2
                 exit 1
             fi
@@ -198,7 +198,7 @@ function neovim_update_treesitter_parsers() {
     }
     # headless nvim does not end its output with a newline
     echo
-    if grep -qE '^Error |E[0-9]+: ' "$nvim_log"; then
+    if grep -qE '^Error |E[0-9]+: |\] error: ' "$nvim_log"; then
         echo "$(tag ERROR): 'nvim' reported errors during Treesitter parser update (log: $nvim_log)" >&2
         exit 1
     fi
