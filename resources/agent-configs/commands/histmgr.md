@@ -21,12 +21,13 @@ python3 {{agent_home}}/custom/scripts/histmgr/histmgr.py --agent {{agent}} {{arg
 |------------|------|
 | recent sessions for project X | `list -p X -n 20` |
 | sessions matching text / date range | `list -q REGEX --since YYYY-MM-DD --until YYYY-MM-DD` |
-| what can I turn into a skill/command | `mine --exclude-existing` (narrow: `--tag kamailio`) |
+| what can I turn into a skill/command | `mine --exclude-existing` (or `mine --mode discover`; narrow: `--tag kamailio`) |
+| which installed skills/commands are used most | `mine --mode known` |
 | the other agent's history | `--agent junie list -n 20` · `--agent claude mine` |
 | details / transcript of one session | `show SESSION_ID --transcript --max-chars 8000` |
 | free disk / prune old sessions | `delete --dry-run --until YYYY-MM-DD` → after explicit OK: same + `--yes` |
 | usage statistics | `stats` (or `stats --tag TAG`) |
-| which patterns does `mine` detect | `patterns` |
+| which installed skills/commands `mine` matches | `patterns` (or `patterns --json`) |
 
 **Preconditions / side effects**
 

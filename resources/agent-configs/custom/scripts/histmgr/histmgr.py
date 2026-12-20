@@ -24,8 +24,20 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from agent_target import AGENT_NAMES, AgentSelectionError, agent_home, resolve_agent  # noqa: E402
+from miner import (  # noqa: E402
+    DEFAULT_CLUSTER_THRESHOLD,
+    DEFAULT_MATCH_THRESHOLD,
+    DEFAULT_MIN_CLUSTER_SIZE,
+    ArtifactCatalog,
+    extract_signals,
+    load_artifact_catalog,
+    match_session_to_catalog,
+    mine_sessions,
+    resolve_tag_filter,
+)
 
 DEFAULT_JUNIE_HOME = Path(os.environ.get('JUNIE_HOME', Path.home() / '.junie'))
 SESSIONS_DIRNAME = 'sessions'
@@ -35,59 +47,15 @@ CLAUDE_PROJECTS_DIRNAME = 'projects'
 CLAUDE_SESSION_SIDECARS = ('file-history', 'session-env')
 _SESSION_ID_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]*$')
 
-# Recurring workflow detectors → candidate skill/command names
-# id, kind(skill|command|either), suggested_name, regex
-PATTERN_RULES: list[tuple[str, str, str, re.Pattern[str]]] = [
-    ('todo_implement', 'skill', 'dev-project-todo-implement',
-     re.compile(r'todo-[a-f0-9]+|implement\s+`?todo|trackers/todo|FIXME|close this todo', re.I)),
-    ('commit_message', 'skill', 'vcs-git-commit-create',
-     re.compile(r'commit message|staged changes|conventional commit|summarize the pending|do not change the git state', re.I)),
-    ('fix_from_logs', 'skill', 'dev-project-fixIssue-fromLogs',
-     re.compile(
-         r'clion-build|cmake.*log|fix the build errors|ninja: error|journalctl|condensed-errors|triage these logs|system doctor',
-         re.I,
-     )),
-    ('kamailio', 'skill', 'dev-kamailio-platform-manage',
-     re.compile(r'kamailio|dsiprouter|modparam|pike|rate.?limit|kamcmd|kamctl', re.I)),
-    ('spec_implement', 'skill', 'dev-project-spec-implement',
-     re.compile(r'\.docx|interface.control|openapi|asyncapi|\.proto\b|implement from (the )?spec|requirements matrix', re.I)),
-    ('editor_config', 'skill', 'dev-editor-config-manage',
-     re.compile(r'\bneovim\b|\bnvim\b|\bvimrc\b|vimpager|nvimpager|\bemacs\b|\bzed\b|\bmicro\b', re.I)),
-    ('agents_bootstrap', 'skill', 'docs-agents-project-bootstrap',
-     re.compile(r'agents\.md|sad.?kitti|agent instructions|parent documentation|bootstrap.*agent', re.I)),
-    ('docs_update', 'skill', 'docs-project-documentation-update',
-     re.compile(r'update the readme|organize.*documentation|outdated docs|documentation drift|sync readme', re.I)),
-    ('skill_author', 'skill', 'dev-agents-skill-create',
-     re.compile(r'create a skill|agent skill|~/\.(junie|claude)/skills|update.*skill', re.I)),
-    ('session_mine', 'command', 'histmgr',
-     re.compile(r'session history|reusable (logic|workflow)|skill.?mine|/histmgr', re.I)),
-    ('sectool', 'command', 'sectool',
-     re.compile(r'/sectool|security tools|sectools/', re.I)),
-    ('agentmgr', 'command', 'agentmgr',
-     re.compile(r'/agentmgr|agent management|tune (the )?agent|sadkitti (lint|scan|graph)|workflow audit', re.I)),
-    ('terraform', 'skill', 'infra-terraform-any-manage',
-     re.compile(r'\bterraform\b|\bopentofu\b|terraform\.tf|\.tfvars\b', re.I)),
-    ('bash_script', 'skill', 'dev-bash-script-review',
-     re.compile(r'bash guideline|shell script|review\s+(the\s+)?(bash|shell)|\.sh\b.*\breview\b|audit.*\bbash\b', re.I)),
-    ('bash_utility', 'skill', 'dev-bash-utility-create',
-     re.compile(r'bash (helper|utility|library)|shared bash|reusable bash', re.I)),
-    ('github_pr', 'skill', 'vcs-forge-pr-create',
-     re.compile(r'\bpull request\b|\bopen a pr\b|create a pr\b|gh pr create|forge pr create|gcli (pulls|pr) create', re.I)),
-    ('forge_cli', 'skill', 'vcs-forge-any-manage',
-     re.compile(r'\bforge (pr|issue|ci|api|release|milestone|label|auth|repo)\b|git-pkgs/forge|\bgh (pr|issue|run|api|repo|release)\b', re.I)),
-    ('gcli', 'skill', 'vcs-gcli-any-manage',
-     re.compile(r'\bgcli\b|herrhotzenplotz|bugzilla', re.I)),
-    ('docx_edit', 'skill', 'docs-docx-document-edit',
-     re.compile(r'edit.*\.docx|docx (layout|document)', re.I)),
-    ('notion', 'skill', 'docs-notion-knowledge-capture',
-     re.compile(r'\bnotion\b', re.I)),
-    ('playwright', 'skill', 'web-playwright-webapp-test',
-     re.compile(r'\bplaywright\b|e2e test|browser automat', re.I)),
-    ('threat_model', 'skill', 'sec-dev-threatModel-create',
-     re.compile(r'threat model|abuse path|stride', re.I)),
-    ('frontend_ui', 'skill', 'web-frontend-ui-create',
-     re.compile(r'landing page|react component|frontend ui|beautify.*(ui|page)', re.I)),
-]
+_CATALOG_CACHE: dict[Path, ArtifactCatalog] = {}
+
+
+def get_catalog(home: Path | None = None, *, refresh: bool = False) -> ArtifactCatalog:
+    """Load and cache the dynamic skill/command catalog for an agent home."""
+    resolved = (home or junie_home()).expanduser().resolve()
+    if refresh or resolved not in _CATALOG_CACHE:
+        _CATALOG_CACHE[resolved] = load_artifact_catalog(resolved)
+    return _CATALOG_CACHE[resolved]
 
 
 @dataclass
@@ -218,7 +186,8 @@ def read_transcript_head(path: Path | None, limit: int = 8000) -> str:
     if not t.is_file():
         return ''
     try:
-        return t.read_text(encoding='utf-8', errors='replace')[:limit]
+        with t.open(encoding='utf-8', errors='replace') as fh:
+            return fh.read(limit)
     except OSError:
         return ''
 
@@ -532,6 +501,8 @@ def apply_filters(
     status: str | None = None,
     min_transcript_kb: int | None = None,
     limit: int | None = None,
+    home: Path | None = None,
+    catalog: ArtifactCatalog | None = None,
 ) -> list[SessionRow]:
     out = list(rows)
     if project:
@@ -563,19 +534,28 @@ def apply_filters(
         s = status.lower()
         out = [r for r in out if (r.status or '').lower() == s]
     if tag:
+        cat = catalog if catalog is not None else get_catalog(home)
+        target_tags = resolve_tag_filter(tag, cat) or {tag}
         for r in out:
             if not r.tags:
-                r.tags = detect_tags(r)
-        out = [r for r in out if tag in r.tags]
+                r.tags = detect_tags(r, catalog=cat)
+        out = [r for r in out if any(t in target_tags for t in r.tags)]
     if limit is not None and limit >= 0:
         out = out[:limit]
     return out
 
 
-def detect_tags(row: SessionRow) -> list[str]:
-    blob = f'{row.task_name or ""}\n{row_text(row, 6000)}'
-    tags = [pid for pid, _kind, _name, cre in PATTERN_RULES if cre.search(blob)]
-    return tags or ['other']
+def detect_tags(
+    row: SessionRow,
+    home: Path | None = None,
+    *,
+    catalog: ArtifactCatalog | None = None,
+    threshold: float = DEFAULT_MATCH_THRESHOLD,
+) -> list[str]:
+    cat = catalog if catalog is not None else get_catalog(home)
+    sig = extract_signals(row)
+    matches = match_session_to_catalog(sig, cat, threshold=threshold)
+    return [aid for aid, _score, _exp, _terms in matches] or ['other']
 
 
 def existing_artifacts(home: Path | None = None) -> tuple[set[str], set[str]]:
@@ -584,10 +564,14 @@ def existing_artifacts(home: Path | None = None) -> tuple[set[str], set[str]]:
     commands: set[str] = set()
     skills_dir = home / 'skills'
     if skills_dir.is_dir():
-        skills = {p.name for p in skills_dir.iterdir() if p.is_dir()}
+        skills = {
+            p.name
+            for p in skills_dir.iterdir()
+            if not p.name.startswith('.') and p.is_dir() and (p / 'SKILL.md').is_file()
+        }
     commands_dir = home / 'commands'
     if commands_dir.is_dir():
-        commands = {p.stem for p in commands_dir.glob('*.md')}
+        commands = {p.stem for p in commands_dir.glob('*.md') if not p.name.startswith('.')}
     return skills, commands
 
 
@@ -608,6 +592,7 @@ def annotate_existence(candidates: list[dict[str, Any]], home: Path | None = Non
 def cmd_list(args: argparse.Namespace) -> int:
     be = _backend(args)
     root = be.root
+    cat = get_catalog(be.home)
     rows = apply_filters(
         be.load_rows(),
         project=args.project,
@@ -618,6 +603,7 @@ def cmd_list(args: argparse.Namespace) -> int:
         status=args.status,
         min_transcript_kb=args.min_kb,
         limit=args.limit,
+        catalog=cat,
     )
     if args.json:
         payload = [
@@ -629,7 +615,7 @@ def cmd_list(args: argparse.Namespace) -> int:
                 'updatedAt': r.updated_at,
                 'when': r.when(),
                 'transcriptBytes': r.transcript_size,
-                'tags': r.tags or detect_tags(r),
+                'tags': r.tags or detect_tags(r, catalog=cat),
                 'agent': r.agent,
             }
             for r in rows
@@ -658,7 +644,7 @@ def cmd_show(args: argparse.Namespace) -> int:
         return 1
     row, meta = found
     meta['agent'] = be.name
-    meta['tags'] = detect_tags(row)
+    meta['tags'] = detect_tags(row, catalog=get_catalog(be.home))
     meta['when'] = row.when()
     print(json.dumps(meta, indent=2))
     t, text = be.transcript(row)
@@ -674,33 +660,26 @@ def cmd_show(args: argparse.Namespace) -> int:
     return 0
 
 
-def mine_candidates(rows: list[SessionRow]) -> list[dict[str, Any]]:
-    buckets: dict[str, dict[str, Any]] = {}
-    for pid, kind, name, _cre in PATTERN_RULES:
-        buckets[pid] = {
-            'id': pid,
-            'kind': kind,
-            'suggested_name': name,
-            'count': 0,
-            'examples': [],
-        }
-    for r in rows:
-        blob = f'{r.task_name or ""}\n{row_text(r, 6000)}'
-        for pid, _kind, _name, cre in PATTERN_RULES:
-            if cre.search(blob):
-                b = buckets[pid]
-                b['count'] += 1
-                if len(b['examples']) < 5:
-                    b['examples'].append(
-                        {
-                            'sessionId': r.session_id,
-                            'taskName': r.task_name,
-                            'projectDir': r.project_dir,
-                            'when': r.when(),
-                        }
-                    )
-    ranked = sorted(buckets.values(), key=lambda x: x['count'], reverse=True)
-    return [b for b in ranked if b['count'] > 0]
+def mine_candidates(
+    rows: list[SessionRow],
+    home: Path | None = None,
+    *,
+    catalog: ArtifactCatalog | None = None,
+    mode: str = 'all',
+    match_threshold: float = DEFAULT_MATCH_THRESHOLD,
+    cluster_threshold: float = DEFAULT_CLUSTER_THRESHOLD,
+    min_cluster_size: int = DEFAULT_MIN_CLUSTER_SIZE,
+) -> list[dict[str, Any]]:
+    cat = catalog if catalog is not None else get_catalog(home)
+    candidates, _tags = mine_sessions(
+        rows,
+        cat,
+        mode=mode,
+        match_threshold=match_threshold,
+        cluster_threshold=cluster_threshold,
+        min_cluster_size=min_cluster_size,
+    )
+    return candidates
 
 
 def _selection_payload(selected: list[dict[str, Any]], guidance: str, agent: str = 'junie') -> dict[str, Any]:
@@ -768,6 +747,7 @@ def interactive_choose(candidates: list[dict[str, Any]], guidance: str, agent: s
 def cmd_mine(args: argparse.Namespace) -> int:
     be = _backend(args)
     root = be.root
+    cat = get_catalog(be.home)
     rows = apply_filters(
         be.load_rows(),
         project=args.project,
@@ -778,8 +758,17 @@ def cmd_mine(args: argparse.Namespace) -> int:
         status=args.status,
         min_transcript_kb=args.min_kb,
         limit=None,
+        catalog=cat,
     )
-    candidates = mine_candidates(rows)
+    effective_min_cluster = max(args.min_cluster_size, args.min_hits or 1)
+    candidates = mine_candidates(
+        rows,
+        catalog=cat,
+        mode=args.mode,
+        match_threshold=args.match_threshold,
+        cluster_threshold=args.cluster_threshold,
+        min_cluster_size=effective_min_cluster,
+    )
     annotate_existence(candidates, be.home)
     if args.min_hits and args.min_hits > 1:
         candidates = [c for c in candidates if c['count'] >= args.min_hits]
@@ -792,20 +781,52 @@ def cmd_mine(args: argparse.Namespace) -> int:
 
     if args.json:
         json.dump(
-            {'agent': be.name, 'candidates': candidates, 'guidance': guidance, 'session_count': len(rows)},
+            {
+                'agent': be.name,
+                'mode': args.mode,
+                'catalog_size': len(cat.artifacts),
+                'candidates': candidates,
+                'guidance': guidance,
+                'session_count': len(rows),
+            },
             sys.stdout,
             indent=2,
         )
         print()
         return 0
 
-    print(f'Mined {len(candidates)} candidate patterns from {len(rows)} {be.name} sessions ({root})')
+    n_new = sum(1 for c in candidates if c.get('source') == 'discovered')
+    n_known = sum(1 for c in candidates if c.get('source') == 'known')
+    print(
+        f'Mined {len(candidates)} candidates ({n_new} discovered clusters, {n_known} matched existing '
+        f'from {len(cat.artifacts)} installed) across {len(rows)} {be.name} sessions ({root})'
+    )
     if guidance:
         print(f'Extra guidance: {guidance}')
     print()
     for i, c in enumerate(candidates, 1):
-        exists = 'EXISTS' if c['already_exists'] else 'new'
-        print(f'{i:2d}. [{c["count"]:3d} hits] {c["suggested_name"]}  ({c["kind"]}, {exists})')
+        if c.get('source') == 'discovered':
+            coh = c.get('cohesion', 0.0)
+            print(f'{i:2d}. [{c["count"]:3d} hits] {c["suggested_name"]}  (NEW cluster, cohesion={coh:.2f})')
+            kws = c.get('keywords') or []
+            if kws:
+                print(f'      keywords: {", ".join(kws[:6])}')
+            meta_parts: list[str] = []
+            if c.get('top_commands'):
+                meta_parts.append(f'tools: {", ".join(c["top_commands"][:4])}')
+            if c.get('top_files'):
+                meta_parts.append(f'files: {", ".join(c["top_files"][:4])}')
+            if meta_parts:
+                print(f'      {"   ".join(meta_parts)}')
+        else:
+            exists = 'EXISTS' if c['already_exists'] else 'new'
+            exp = c.get('explicit_count', 0)
+            avg = c.get('avg_score', 0.0)
+            extra = f', explicit={exp}' if exp else ''
+            print(f'{i:2d}. [{c["count"]:3d} hits] {c["suggested_name"]}  ({c["kind"]}, {exists}{extra}, avg={avg:.2f})')
+            kws = c.get('keywords') or []
+            if kws:
+                print(f'      matched: {", ".join(kws[:5])}')
         for ex in c['examples'][:3]:
             print(f'      - {ex["when"]} {ex["sessionId"]}  {ex.get("taskName") or ""}')
     print()
@@ -827,6 +848,7 @@ def cmd_choose(args: argparse.Namespace) -> int:
             return 1
     else:
         be = _backend(args)
+        cat = get_catalog(be.home)
         rows = apply_filters(
             be.load_rows(),
             project=args.project,
@@ -837,9 +859,19 @@ def cmd_choose(args: argparse.Namespace) -> int:
             status=args.status,
             min_transcript_kb=args.min_kb,
             limit=None,
+            catalog=cat,
         )
-        candidates = mine_candidates(rows)
+        candidates = mine_candidates(
+            rows,
+            catalog=cat,
+            mode=args.mode,
+            match_threshold=args.match_threshold,
+            cluster_threshold=args.cluster_threshold,
+            min_cluster_size=args.min_cluster_size,
+        )
         annotate_existence(candidates, be.home)
+        if args.exclude_existing:
+            candidates = [c for c in candidates if not c.get('already_exists')]
 
     ids: list[int] = []
     for tok in (args.ids or '').split(','):
@@ -941,6 +973,7 @@ def cmd_delete(args: argparse.Namespace) -> int:
             status=args.status,
             min_transcript_kb=args.min_kb,
             limit=args.limit,
+            catalog=get_catalog(be.home),
         )
         targets.extend(r.session_id for r in rows)
     elif not targets:
@@ -1020,6 +1053,7 @@ def cmd_delete(args: argparse.Namespace) -> int:
 def cmd_stats(args: argparse.Namespace) -> int:
     be = _backend(args)
     root = be.root
+    cat = get_catalog(be.home)
     rows = apply_filters(
         be.load_rows(),
         project=args.project,
@@ -1030,6 +1064,7 @@ def cmd_stats(args: argparse.Namespace) -> int:
         status=args.status,
         min_transcript_kb=args.min_kb,
         limit=None,
+        catalog=cat,
     )
     by_proj = Counter((r.project_dir or '(none)') for r in rows)
     with_t = sum(1 for r in rows if r.transcript_size > 0)
@@ -1039,10 +1074,10 @@ def cmd_stats(args: argparse.Namespace) -> int:
         print(f'  {n:4d}  {p}')
     tag_c: Counter[str] = Counter()
     for r in rows:
-        for t in detect_tags(r):
+        for t in r.tags or detect_tags(r, catalog=cat):
             tag_c[t] += 1
-    print('pattern tags:')
-    for t, n in tag_c.most_common():
+    print('matched artifacts:')
+    for t, n in tag_c.most_common(args.limit or 30):
         print(f'  {n:4d}  {t}')
     if args.json:
         json.dump(
@@ -1050,6 +1085,7 @@ def cmd_stats(args: argparse.Namespace) -> int:
                 'agent': be.name,
                 'total': len(rows),
                 'with_transcript': with_t,
+                'catalog_size': len(cat.artifacts),
                 'projects': by_proj.most_common(),
                 'tags': tag_c.most_common(),
             },
@@ -1060,10 +1096,45 @@ def cmd_stats(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_patterns(_args: argparse.Namespace) -> int:
-    """List built-in mining pattern rules."""
-    for pid, kind, name, cre in PATTERN_RULES:
-        print(f'{pid:20} {kind:8} {name:40} {cre.pattern}')
+def cmd_patterns(args: argparse.Namespace) -> int:
+    """List dynamically loaded skills and commands used for known-artifact matching."""
+    be = _backend(args)
+    cat = get_catalog(be.home)
+    if args.json:
+        payload = [
+            {
+                'id': art.id,
+                'kind': art.kind,
+                'name': art.name,
+                'description': art.description,
+                'top_terms': [
+                    t
+                    for t, _ in sorted(
+                        cat.vectors.get(art.id, {}).items(),
+                        key=lambda kv: kv[1],
+                        reverse=True,
+                    )[:8]
+                ],
+            }
+            for art in cat.artifacts
+        ]
+        json.dump({'agent': be.name, 'home': str(be.home), 'count': len(payload), 'artifacts': payload}, sys.stdout, indent=2)
+        print()
+        return 0
+    if cat.empty:
+        print(f'No installed skills/commands found under {be.home} (mine will still discover clusters via TF-IDF).')
+        return 0
+    print(f'Loaded {len(cat.artifacts)} installed artifacts from {be.home}:')
+    for art in cat.artifacts:
+        top_terms = [
+            t
+            for t, _ in sorted(
+                cat.vectors.get(art.id, {}).items(),
+                key=lambda kv: kv[1],
+                reverse=True,
+            )[:6]
+        ]
+        print(f'{art.kind:8} {art.id:42} {", ".join(top_terms)}')
     return 0
 
 
@@ -1107,13 +1178,37 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument('--max-chars', type=int, default=20000)
     sp.set_defaults(func=cmd_show)
 
-    sp = sub.add_parser('mine', help='Mine reusable skill/command candidates')
+    sp = sub.add_parser('mine', help='Mine reusable skill/command candidates (dynamic match + TF-IDF discovery)')
     add_filters(sp)
     sp.add_argument('--json', action='store_true')
     sp.add_argument('--guidance', '-g', default='', help='Extra guidance for later authors')
     sp.add_argument('--no-interactive', action='store_true')
-    sp.add_argument('--exclude-existing', action='store_true', help='Hide patterns that already have a skill/command')
-    sp.add_argument('--min-hits', type=int, default=1, help='Minimum session hits to list a pattern')
+    sp.add_argument('--exclude-existing', action='store_true', help='Hide matches for already-installed skills/commands')
+    sp.add_argument('--min-hits', type=int, default=1, help='Minimum session hits to list a candidate')
+    sp.add_argument(
+        '--mode',
+        choices=['all', 'discover', 'known'],
+        default='all',
+        help='Show discovered novel clusters, matched existing artifacts, or both (default: all)',
+    )
+    sp.add_argument(
+        '--match-threshold',
+        type=float,
+        default=DEFAULT_MATCH_THRESHOLD,
+        help=f'Cosine threshold for matching installed skills/commands (default: {DEFAULT_MATCH_THRESHOLD})',
+    )
+    sp.add_argument(
+        '--cluster-threshold',
+        type=float,
+        default=DEFAULT_CLUSTER_THRESHOLD,
+        help=f'Cosine threshold for TF-IDF workflow clustering (default: {DEFAULT_CLUSTER_THRESHOLD})',
+    )
+    sp.add_argument(
+        '--min-cluster-size',
+        type=int,
+        default=DEFAULT_MIN_CLUSTER_SIZE,
+        help=f'Minimum sessions to report a discovered cluster (default: {DEFAULT_MIN_CLUSTER_SIZE})',
+    )
     sp.set_defaults(func=cmd_mine)
 
     sp = sub.add_parser('choose', help='Select mine candidates as skill or command')
@@ -1123,6 +1218,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument('--as', dest='as_kind', choices=['skill', 'command'], help='Force artifact type')
     sp.add_argument('--guidance', '-g', default='')
     sp.add_argument('--write', help='Write selection JSON path')
+    sp.add_argument('--exclude-existing', action='store_true')
+    sp.add_argument('--mode', choices=['all', 'discover', 'known'], default='all')
+    sp.add_argument('--match-threshold', type=float, default=DEFAULT_MATCH_THRESHOLD)
+    sp.add_argument('--cluster-threshold', type=float, default=DEFAULT_CLUSTER_THRESHOLD)
+    sp.add_argument('--min-cluster-size', type=int, default=DEFAULT_MIN_CLUSTER_SIZE)
     sp.set_defaults(func=cmd_choose)
 
     sp = sub.add_parser('delete', help='Delete session dirs + index rows')
@@ -1143,7 +1243,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument('--json', action='store_true')
     sp.set_defaults(func=cmd_stats)
 
-    sp = sub.add_parser('patterns', help='List built-in mine pattern rules')
+    sp = sub.add_parser('patterns', help='List dynamically loaded skills/commands used by mine')
+    sp.add_argument('--json', action='store_true')
     sp.set_defaults(func=cmd_patterns)
 
     return p
@@ -1201,4 +1302,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == '__main__':
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except BrokenPipeError:
+        sys.exit(0)
