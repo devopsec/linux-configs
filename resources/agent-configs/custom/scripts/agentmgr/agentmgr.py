@@ -57,6 +57,7 @@ from lib.steer import (  # noqa: E402
     scan_routing_blocks,
 )
 from lib.tune import recommend_tuning, render_tuning, set_effort, tuning_snapshot  # noqa: E402
+from lib.usage_audit import build_usage_audit, render_usage_audit  # noqa: E402
 from lib.workflow import run_audit  # noqa: E402
 
 
@@ -773,6 +774,22 @@ def cmd_workflow(args: argparse.Namespace) -> int:
     return _print(text)
 
 
+def cmd_audit(args: argparse.Namespace) -> int:
+    p = _paths(args)
+    s = _style(args)
+    project = Path(args.project).expanduser() if args.project else None
+    report = build_usage_audit(
+        p,
+        days=args.days,
+        project=project,
+        large_mb=args.large_mb,
+        loop_threshold=args.loop_threshold,
+    )
+    if args.json:
+        return _print(json.dumps(report, indent=2))
+    return _print(render_usage_audit(report, s))
+
+
 def cmd_sadkitti(args: argparse.Namespace) -> int:
     root = Path(args.directory).expanduser().resolve() if args.directory else Path.cwd()
     if args.action == 'scan':
@@ -1113,6 +1130,18 @@ tune, workflow and models are Junie-specific.
     p_wf.add_argument('events', nargs='?', default='latest', help='path | session-id | latest')
     p_wf.add_argument('--mermaid', action='store_true')
     p_wf.set_defaults(func=cmd_workflow)
+
+    # audit (cross-agent usage, subagent model tiering, loop/session size hygiene)
+    p_aud = add(
+        'audit',
+        'Cross-agent usage, subagent model tiering, and cost-hygiene audit',
+        ['audit --days 7', '--agent claude audit --days 7 --project .', 'audit --json'],
+    )
+    p_aud.add_argument('--days', type=int, default=7, help='Lookback window in days (default: 7)')
+    p_aud.add_argument('--project', '-p', default=None, help='Also inspect repo-local .claude/agents & .junie/agents')
+    p_aud.add_argument('--large-mb', type=float, default=2.0, help='Flag sessions >= this size in MiB (default: 2.0)')
+    p_aud.add_argument('--loop-threshold', type=int, default=3, help='Flag repeated starting prompts >= N times (default: 3)')
+    p_aud.set_defaults(func=cmd_audit)
 
     # sadkitti
     p_sad = add('sadkitti', 'SAD KITTI scan / lint / graph', ['sadkitti lint ~/.junie/custom/docs', 'sadkitti graph ~/.junie --mermaid'])

@@ -1,5 +1,5 @@
 ---
-description: "Manage coding agents (Junie CLI, Claude Code) — inventory, docs, config, skills, commands, steer, sadkitti; tune/workflow for Junie"
+description: "Manage coding agents (Junie CLI, Claude Code) — inventory, docs, config, skills, commands, steer, sadkitti, usage audit; tune/workflow for Junie"
 allowPromptArgument: true
 argument-hint: "[subcommand] [args...]"
 ---
@@ -29,6 +29,7 @@ python3 {{agent_home}}/custom/scripts/agentmgr/agentmgr.py --agent {{agent}} {{a
 | find a skill by keyword | `skills list -q WORD` |
 | check the slash commands | `commands lint --examples` |
 | MCP servers configured | `mcp` (env/header values are redacted for Claude Code) |
+| usage, subagent model tiering & loop cost audit (both agents) | `audit --days 7` (`--project .` to include repo subagents) |
 | Junie: tokens / cost / tool use of the last session | `--agent junie workflow audit latest` (`--mermaid` for a graph) |
 | Junie: tuning advice / reasoning effort | `--agent junie tune show --recommend` · `--agent junie tune effort MODEL low --write` |
 | Junie: available / configured models | `--agent junie models` |
@@ -60,4 +61,6 @@ config get model
 --agent junie tune show --recommend
 --agent junie workflow audit latest --mermaid
 --agent claude mcp
+--agent claude audit --days 7 --project .
+audit --days 7 --json
 ```

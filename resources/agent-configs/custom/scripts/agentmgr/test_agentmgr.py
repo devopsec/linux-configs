@@ -565,5 +565,62 @@ class TestClaudeAgent(unittest.TestCase):
             self.assertIn('Claude Code agent status', r.stdout)
 
 
+class TestUsageAudit(unittest.TestCase):
+    def test_claude_audit_flags_subagent_and_loops(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / 'claude'
+            (home / 'agents').mkdir(parents=True)
+            (home / 'agents' / 'explore.md').write_text(
+                '---\nname: Explore\nmodel: opus\ndisallowedTools: Edit, Write\n---\nSearch only.\n',
+                encoding='utf-8',
+            )
+            (home / 'agents' / 'unpinned.md').write_text(
+                '---\nname: Helper\n---\nNo model set.\n',
+                encoding='utf-8',
+            )
+            proj_dir = home / 'projects' / '-tmp-demo'
+            proj_dir.mkdir(parents=True)
+            for idx in range(3):
+                rec_u = json.dumps({'type': 'user', 'message': {'content': 'Board check'}})
+                rec_a = json.dumps({
+                    'type': 'assistant',
+                    'message': {
+                        'model': 'claude-opus-4-6',
+                        'usage': {'input_tokens': 100, 'cache_read_input_tokens': 5000, 'output_tokens': 50},
+                    },
+                })
+                (proj_dir / f'sess-{idx}.jsonl').write_text(rec_u + '\n' + rec_a + '\n', encoding='utf-8')
+            r = run_cli(
+                '--agent', 'claude', '--home', str(home), '--no-color',
+                'audit', '--days', '7', '--loop-threshold', '3', '--json',
+                env=_agentless_env(),
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            data = json.loads(r.stdout)
+            self.assertEqual(data['sessions']['sessions_scanned'], 3)
+            self.assertIn('claude-opus-4-6', data['sessions']['models'])
+            areas = {f['area'] for f in data['findings']}
+            self.assertIn('subagent-model', areas)
+            self.assertIn('recurring-loop', areas)
+
+    def test_junie_audit_runs_read_only(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / 'junie'
+            sdir = home / 'sessions' / 'session-1'
+            sdir.mkdir(parents=True)
+            (sdir / 'transcript.md').write_text('# transcript\n', encoding='utf-8')
+            (home / 'settings.json').write_text(json.dumps({'model': 'gemini-4-neon'}), encoding='utf-8')
+            r = run_cli(
+                '--agent', 'junie', '--home', str(home), '--no-color',
+                'audit', '--days', '7', '--json',
+                env=_agentless_env(),
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            data = json.loads(r.stdout)
+            self.assertEqual(data['agent'], 'junie')
+            self.assertEqual(data['sessions']['sessions_scanned'], 1)
+            self.assertEqual(data['sessions']['default_model'], 'gemini-4-neon')
+
+
 if __name__ == '__main__':
     unittest.main()
