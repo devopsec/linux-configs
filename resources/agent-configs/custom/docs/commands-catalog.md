@@ -6,11 +6,12 @@ User-level slash commands shared by Junie CLI and Claude Code. Project commands 
 | Command | Script / target | Purpose |
 |---------|-----------------|--------|
 | **`/histmgr`** | `~/.<agent>/custom/scripts/histmgr/histmgr.py` | Session history (Junie or Claude Code): `list`, `show`, `mine`, `choose`, `delete`, `stats`, `patterns` |
-| **`/agentmgr`** | `~/.<agent>/custom/scripts/agentmgr/agentmgr.py` | Agent mgmt: `status`, `docs`, `skills`, `commands` (`lint --examples`), `config`, `steer`, `sadkitti`, `test`, `mcp`; Junie-only `tune`, `workflow`, `models` |
+| **`/agentmgr`** | `~/.<agent>/custom/scripts/agentmgr/agentmgr.py` | Agent mgmt: `status`, `docs`, `skills`, `commands` (`lint --examples`), `config`, `steer`, `sadkitti`, `test`, `mcp`, `audit` (cross-agent usage/subagent tiering); Junie-only `tune`, `workflow`, `models` |
+| **`/handoff`** | `~/.<agent>/custom/scripts/handoff/handoff.py` | Cross-agent session handoffs (Junie CLI & Claude Code): `write` (live-state scaffold), `resume` (verify drift + excerpt), `list` |
 | **`/sectool`** | `~/.<agent>/custom/scripts/sectools/sectool.py` | Security tools: `audit` (live GCP), `review` (IaC), `remediate`, `refactor` (non-interactive by default) |
 | **`/find-housing`** | `~/.<agent>/custom/scripts/find-housing/find_housing.py` | Realtor.com (HomeHarvest), Craigslist and Zillow rental search (no LLM): `--city` (required unless in `~/.config/find_housing.cfg`), repeatable `--source`, rent/bed/bath/sqft/`--property-type` filters, search area by `--draw` (map in the browser) or `--area`, `--query`, `--details`, result cache, `--save`/`--list-saved`, `--watch`, `--format table\|json\|map`, `--source json:FILE`/`map:FILE` (filter, print or map an earlier result) |
 
-**Direct (no agent) shims:** `~/.<agent>/custom/bin/{agentmgr,histmgr,sectool,find-housing}` (symlink onto `PATH` / `~/.local/bin` if desired). They resolve the script next to themselves, so either agent's copy works. Prefer these when you want zero-LLM latency.
+**Direct (no agent) shims:** `~/.<agent>/custom/bin/{agentmgr,handoff,histmgr,sectool,find-housing}` (symlink onto `PATH` / `~/.local/bin` if desired). They resolve the script next to themselves, so either agent's copy works. Prefer these when you want zero-LLM latency.
 
 **Target agent (`histmgr`, `agentmgr`):** `--agent junie|claude`, else `AGENT_TARGET`, else the agent that launched the process (Claude Code exports `CLAUDECODE`; Junie its session variables), else the only installed agent, else an interactive prompt when run standalone in a terminal; without a terminal the tools exit 2 asking for `--agent`. Inside an agent the command body already passes `--agent <that agent>`; a user `--agent` in the arguments wins. `--home PATH` overrides the selected agent's home. `sectool` and `find-housing` have no agent-specific state.
 
